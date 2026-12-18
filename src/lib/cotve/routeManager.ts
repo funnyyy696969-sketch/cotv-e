@@ -1,7 +1,7 @@
 import { settings } from "./config";
 import type { PlannedRoute, RoadGraph, RoutingMode } from "./types";
-import { astar, dijkstra } from "./baselines";
-import { edgeTravelTime, isTurnAllowed, routeEstimatedTime, routeLength } from "./network";
+import { astar, astarDistance, dijkstra } from "./baselines";
+import { isTurnAllowed, routeEstimatedTime, routeLength } from "./network";
 import { RoadGNN } from "./gnn";
 import {
   PpoAgent,
@@ -110,6 +110,25 @@ export function planRoutePpo(
   throw new Error(`No connected route from node ${start} to ${goal}`);
 }
 
+/**
+ * THE ambulance route planner: shortest ACTUAL OSM ROAD DISTANCE via A*.
+ *
+ * Edge cost is the real segment length in metres and the heuristic is the
+ * straight-line distance — no traffic, congestion, priority or preference
+ * penalties (requirement: get the basic shortest-distance route right first).
+ * Returns the same edge sequence the map draws, so routing and visualization
+ * cannot diverge.
+ */
+export function planRouteShortest(graph: RoadGraph, start: number, goal: number): PlannedRoute {
+  const r = astarDistance(graph, start, goal);
+  if (!r) throw new Error(`A* (shortest road distance) found no route ${start} -> ${goal}`);
+  const route = makeRoute(graph, r.nodePath, r.edgeIds, "astar-distance", r.nodePath.length, 0);
+  if (!validatePath(graph, route.nodePath)) {
+    throw new Error(`A* shortest-distance path failed connectivity validation (${start} -> ${goal})`);
+  }
+  return route;
+}
+
 export function planRouteDijkstra(graph: RoadGraph, start: number, goal: number): PlannedRoute {
   const r = dijkstra(graph, start, goal);
   if (!r) throw new Error(`Dijkstra found no route ${start} -> ${goal}`);
@@ -147,10 +166,13 @@ export function shouldRecalculate(
   currentNode: number,
   dest: number,
 ): boolean {
+  // Distance-based check so a traffic change can never pull the ambulance off
+  // the shortest road-distance route (requirement 4). A recalculation is only
+  // adopted when the A* road distance beats the remaining road distance.
   const remainingEdgeIds = current.edgeIds.slice(currentIdx);
-  let remainTime = 0;
-  for (const id of remainingEdgeIds) remainTime += edgeTravelTime(graph.edgesById.get(id)!);
-  const alt = astar(graph, currentNode, dest);
+  let remainDistance = 0;
+  for (const id of remainingEdgeIds) remainDistance += graph.edgesById.get(id)?.length ?? 0;
+  const alt = astarDistance(graph, currentNode, dest);
   if (!alt) return false;
-  return alt.cost < remainTime * (1 / settings.recalcImprovementRatio);
+  return alt.distance < remainDistance * (1 / settings.recalcImprovementRatio);
 }

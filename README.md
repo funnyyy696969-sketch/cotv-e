@@ -234,7 +234,7 @@ this is stated in the UI). Metrics export to CSV and completed trips persist to 
 
 ## 9. Real datasets (verified sources, prepare-not-block)
 
-**Study city: Chennai, India** (user-selected; never invented). The pipeline uses real,
+**Study city: Bengaluru, India** (user-selected; never invented). The pipeline uses real,
 verifiable datasets and strictly separates real observations from simulated experiments.
 
 ### Verified registry (`src/lib/cotve/datasets/registry.ts` — shown in the app's **Datasets** tab)
@@ -243,13 +243,13 @@ verifiable datasets and strictly separates real observations from simulated expe
 |---|---|---|
 | **IDD** (India Driving Dataset, IIIT-H) | **Account-gated**: register → login → download; no public URL exists | Detection: 46,588 images (31,569/10,225/4,794), VOC-like XML under `Annotations/` + `JPEGImages/`. Segmentation: polygon JSON under `gtFine/`, 10,003 images. Exact vehicle labels: `motorcycle, bicycle, autorickshaw, car, truck, bus, caravan, trailer, train, vehicle fallback`. License: **not publicly verifiable** — shown only inside the logged-in download flow |
 | **CityFlowV2** (AI City Challenge 2022 Track 1) | **Public download** with click-through license (no request form/password per the current access page) | 46 cameras, 16 intersections, 3.58 h, 6 scenarios (3 train/2 val/1 test), 313,931 boxes, 880 identities. Ranking metric **IDF1**. Submission lines: `cam obj frame x y w h xworld yworld`. **Turning-movement ratios / demand matrices: verified absent from documentation.** Released-GT line schema not documented — verified on disk after download |
-| **OpenStreetMap** (Chennai) | Public Overpass API | License **ODbL 1.0** (verified). Measured live (2026-10-23, exact city boundary): **535 hospital nodes, 393 traffic-signal nodes** — see `data/datasets/osm-chennai.json` |
+| **OpenStreetMap** (Bengaluru) | Public Overpass API | License **ODbL 1.0** (verified). Measured live (2026-11-18, exact city boundary): **848 hospital nodes, 1,366 traffic-signal nodes** — regenerate with `bun scripts/fetch-datasets.ts --osm` (no dataset files are bundled) |
 
 ### What is automated vs. manual
 
 - `bun scripts/fetch-datasets.ts` — **ran live here**: confirms IDD's login wall and
   CityFlowV2's public download page from the official endpoints, and extracted the real
-  Chennai counts above. `--osm` refreshes them; `--verify <dir>` verifies an actual
+  Bengaluru counts above. `--osm` refreshes them; `--verify <dir>` verifies an actual
   downloaded dataset (real files, real structure checks, ACTUAL class counts for IDD VOC
   XML and gtFine polygons, GT line-schema report for CityFlow). Missing files abort
   verification with a clear report — **no substitute files are ever generated**.

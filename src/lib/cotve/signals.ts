@@ -52,11 +52,15 @@ export class SignalController {
     for (const s of this.states.values()) {
       s.priorityEnabled = enabled;
       if (!enabled && s.priority !== "none") {
-        // abort any active preemption safely: yellow -> all-red -> normal
+        // abort any active preemption safely: yellow -> all-red -> normal.
+        // Keep the axis that was green (held green during priority, or the
+        // old green axis during a transition) so its yellow is displayed on
+        // the correct approach.
+        const prev = s.priority;
         s.priority = "restoring";
         s.phase = "yellow";
         s.tInPhase = 0;
-        s.priorityAxis = null;
+        s.priorityAxis = prev === "holding" ? s.priorityAxis : s.greenAxis;
       }
     }
   }
@@ -126,26 +130,20 @@ export class SignalController {
         case "none": {
           if (app && !app.passed && app.distanceM <= signalSettings.priorityApproachM) {
             this.requests++;
+            s.priorityAxis = app.axis;
             if (s.phase === "green" && s.greenAxis === app.axis) {
               // already green for the ambulance — no change needed, just hold
               s.priority = "holding";
-              s.priorityAxis = app.axis;
               s.tInPhase = Math.min(s.tInPhase, signalSettings.greenS - 2);
               this.activations++;
             } else {
+              // Safe transition only: any current green runs yellow, then
+              // all-red clearance (never skipped), then the ambulance axis
+              // turns green. A running yellow or all-red finishes first.
               s.priority = "transition";
-              s.priorityAxis = app.axis;
               if (s.phase === "green") {
                 s.phase = "yellow";
                 s.tInPhase = 0;
-              } else if (s.phase === "yellow") {
-                // let yellow finish, all-red next
-              } else {
-                s.phase = "green";
-                s.greenAxis = app.axis;
-                s.tInPhase = 0;
-                s.priority = "holding";
-                this.activations++;
               }
             }
           } else {
@@ -204,11 +202,18 @@ export class SignalController {
   }
 
   colorOf(s: SignalState, axis: 0 | 1): "red" | "yellow" | "green" {
-    if (s.priority === "holding" || s.priority === "transition" || s.priority === "restoring") {
-      if (axis === s.priorityAxis) {
-        return s.phase === "green" ? "green" : s.phase === "yellow" ? "yellow" : "red";
-      }
-      return s.phase === "green" ? "red" : s.phase === "yellow" ? "yellow" : "red";
+    if (s.priority === "holding") {
+      // held green only on the ambulance axis; conflicting axis stays red
+      return axis === s.priorityAxis ? (s.phase === "green" ? "green" : "red") : "red";
+    }
+    if (s.priority === "transition") {
+      // the axis that was green runs its yellow; the ambulance axis is red
+      // until all-red clearance ends and priority becomes holding (green)
+      return s.phase === "yellow" && axis === s.greenAxis ? "yellow" : "red";
+    }
+    if (s.priority === "restoring") {
+      // the previously held axis runs yellow, then all-red, then normal
+      return s.phase === "yellow" && axis === (s.priorityAxis ?? s.greenAxis) ? "yellow" : "red";
     }
     if (s.phase === "allred") return "red";
     return s.greenAxis === axis ? (s.phase === "green" ? "green" : "yellow") : "red";

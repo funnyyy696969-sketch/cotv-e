@@ -1,26 +1,27 @@
 /**
  * Dispatch-origin correctness suite (incident regression).
  *
- * Two real bugs fixed and pinned here:
- *  1. STALE SPLIT: when the dispatch hospital differs from the treatment
- *     hospital, the dispatch access node was inserted with an edge id
- *     captured BEFORE the treatment insert renumbered all edges — the node
- *     was attached to an UNRELATED road, producing phantom geometry through
- *     buildings and a corrupted ambulance start.
- *  2. FLAT MEASURE: hospital travel time used the snapped edge's `from`
- *     junction, ignoring the along-edge offset and one-way direction, so a
- *     physically near hospital could be scored unreachable and never be
- *     chosen as the ambulance's dispatch origin.
+ * Pinned here:
+ *  1. STALE SPLIT: hospital access nodes must attach to their OWN road when the
+ *     dispatch hospital differs from the treatment hospital.
+ *  2. FLAT MEASURE: hospital travel time must count the along-edge offset and
+ *     the one-way direction.
+ *  3. HOSPITAL-BASED UNITS: the dispatched ambulance starts AT its home
+ *     hospital's road door (forecourt connector), never at an arbitrary point.
+ *
+ * The road network is a synthetic but graph-real lattice supplied through the
+ * `fetchRoads` dependency — the production dispatch never builds a synthetic
+ * grid, it only consumes real OSM ways through this same interface.
  */
 import { describe, it, expect } from "vitest";
-import { generateDemoGrid, buildGraph } from "../network";
+import { buildGraph, type RawWay } from "../network";
 import { approachTimeToSnap, astar, exitTimeFromSnap } from "../baselines";
 import { runDispatchFlow } from "../dispatchFlow";
 import { getController } from "../simulation";
 import { toLocal } from "../geo";
 import type { LatLng, LocalPt, RoadGraph } from "../types";
 
-const center: LatLng = { lat: 13.0827, lng: 80.2707 };
+const center: LatLng = { lat: 12.9716, lng: 77.5946 }; // Bengaluru centre
 
 const dLat = (m: number) => m / 111320;
 const dLng = (m: number) => m / (111320 * Math.cos((center.lat * Math.PI) / 180));
@@ -34,17 +35,18 @@ function pointSegDist(p: LocalPt, a: LocalPt, b: LocalPt): number {
   return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
 }
 
-/** all segments of the pristine (pre-insert) road set */
 function pristineSegments(g: RoadGraph): { a: LocalPt; b: LocalPt }[] {
   const segs: { a: LocalPt; b: LocalPt }[] = [];
   for (const e of g.edges) for (let i = 0; i < e.geom.length - 1; i++) segs.push({ a: e.geom[i], b: e.geom[i + 1] });
   return segs;
 }
 
-/** Every out-edge of node must leave ALONG a real road: its first segment's
- * midpoint must lie on the pristine network (max 0.75 m off). */
 function assertOutEdgesOnRoad(graph: RoadGraph, node: number, segs: { a: LocalPt; b: LocalPt }[], label: string) {
-  const outs = (graph.out.get(node) ?? []).map((id) => graph.edgesById.get(id)!);
+  // modelled hospital forecourt connectors are service edges by design (they
+  // deliberately leave the road to reach the building) — check the ROAD edges
+  const outs = (graph.out.get(node) ?? [])
+    .map((id) => graph.edgesById.get(id)!)
+    .filter((e) => e.highwayType !== "service");
   expect(outs.length, `${label}: access node must connect to the road network`).toBeGreaterThan(0);
   const n = graph.nodesById.get(node)!;
   for (const e of outs) {
@@ -55,52 +57,93 @@ function assertOutEdgesOnRoad(graph: RoadGraph, node: number, segs: { a: LocalPt
   }
 }
 
+/** A real-shaped OSM way set: a 7×7 lattice of two-way residential streets. */
+function latticeWays(at: LatLng, size = 7, spacingM = 150): RawWay[] {
+  const ways: RawWay[] = [];
+  let wid = 1;
+  const pt = (r: number, c: number) => ({
+    id: r * size + c,
+    lat: at.lat + dLat((r - (size - 1) / 2) * spacingM),
+    lng: at.lng + dLng((c - (size - 1) / 2) * spacingM),
+  });
+  for (let r = 0; r < size; r++) {
+    for (let c = 0; c < size; c++) {
+      if (c < size - 1) {
+        ways.push({ id: wid++, nodes: [pt(r, c), pt(r, c + 1)], oneway: false, type: r % 3 === 0 ? "secondary" : "residential", maxspeed: null, lanes: null });
+      }
+      if (r < size - 1) {
+        ways.push({ id: wid++, nodes: [pt(r, c), pt(r + 1, c)], oneway: false, type: c % 3 === 0 ? "secondary" : "residential", maxspeed: null, lanes: null });
+      }
+    }
+  }
+  return ways;
+}
+
 function hospitalElement(id: number, lat: number, lng: number, tags: Record<string, string>) {
   return { type: "node" as const, id, lat, lng, tags };
 }
 
 describe("dispatch origin (stale edge-split regression)", () => {
-  it("attaches every access node to its OWN road when dispatch hospital != treatment hospital", async () => {
-    const patient: LatLng = { lat: center.lat + dLat(120), lng: center.lng + dLng(120) };
-    // pristine reference: the SAME deterministic demo grid the flow builds
-    // (flow passes `patient` as center — same seed, same frame)
-    const pristine = generateDemoGrid(patient);
+  it("attaches every access node to its OWN road and starts the unit at its home hospital", async () => {
+    const patient: LatLng = { lat: center.lat + dLat(60), lng: center.lng + dLng(60) };
+    const ways = latticeWays(patient);
+    const pristine = buildGraph({ ways, signals: [], restrictions: [], source: "osm" }, patient);
     const segs = pristineSegments(pristine.graph);
 
-    // near hospital (will be dispatch origin — closest by road)
-    const nearH = hospitalElement(1, center.lat + dLat(150), center.lng + dLng(150), {
-      amenity: "hospital", name: "Near General Hospital",
+    // near hospital: emergency department, no declared specialty -> eligible
+    // as a receiving facility AND the nearest dispatch origin
+    const nearH = hospitalElement(1, center.lat + dLat(70), center.lng + dLng(110), {
+      amenity: "hospital", name: "Near General Hospital", emergency: "yes",
     });
-    // far hospital (will be treatment — cardiology specialty match)
-    const farH = hospitalElement(2, center.lat - dLat(380), center.lng - dLng(380), {
+    // far hospital: verified cardiology capability -> best treatment match
+    const farH = hospitalElement(2, center.lat - dLat(220), center.lng - dLng(220), {
       amenity: "hospital", name: "Far Cardiac Centre", emergency: "yes",
       "healthcare:specialty": "cardiology", phone: "x", website: "x", "addr:street": "x",
     });
 
     const res = await runDispatchFlow(patient, "Heart emergency", {
-      fetchRoads: async () => ({ ok: false as const, error: "offline (unit test)" }), // -> deterministic demo grid
+      fetchRoads: async () => ({
+        ok: true as const,
+        network: { ways, signals: [], restrictions: [], source: "osm" as const },
+        meta: { osmSignalNodes: 0, turnRestrictions: 0, fetchedAt: Date.now(), license: "ODbL 1.0 — © OpenStreetMap contributors", endpoint: "unit-test OSM ways" },
+      }),
       fetchHospitals: async () => ({ ok: true as const, elements: [nearH, farH] }),
       saveManifest: async () => undefined,
     });
 
     expect(res.ok, res.ok ? "" : res.error).toBe(true);
     if (!res.ok) return;
-    // treatment: cardiac specialty match; dispatch: nearest by road time
     expect(res.hospital!.name).toContain("Cardiac");
     expect(res.dispatchHospital!.name).toContain("Near");
     expect(res.dispatchHospital!.id).not.toBe(res.hospital!.id); // exercise the two-insert path
+    expect(res.ambulanceId).toBeTruthy();
 
     const ctrl = getController();
     assertOutEdgesOnRoad(ctrl.graph, ctrl.patientNode, segs, "patient access");
-    assertOutEdgesOnRoad(ctrl.graph, ctrl.hospitalNode, segs, "treatment-hospital access");
-    assertOutEdgesOnRoad(ctrl.graph, ctrl.depotNode, segs, "dispatch-hospital access");
 
-    // ambulance physically departs from the dispatch hospital's access point
-    // (compare in the GRAPH's own projection frame — the demo grid is
-    // projected around the patient, not around `center`)
+    const doorAccess = (door: number, label: string) => {
+      const outs = (ctrl.graph.out.get(door) ?? []).map((id) => ctrl.graph.edgesById.get(id)!);
+      expect(outs.length, `${label}: door node must connect to the road`).toBeGreaterThan(0);
+      const connector = outs.find((e) => e.highwayType === "service");
+      expect(connector, `${label}: door node must reach the road through a forecourt connector`).toBeDefined();
+      return connector!.to;
+    };
+    assertOutEdgesOnRoad(ctrl.graph, doorAccess(ctrl.hospitalNode, "treatment-hospital"), segs, "treatment-hospital access");
+    assertOutEdgesOnRoad(ctrl.graph, doorAccess(ctrl.depotNode, "dispatch-hospital"), segs, "dispatch-hospital access");
+
+    // the ambulance starts AT the dispatch (home) hospital building
     const depot = ctrl.graph.nodesById.get(ctrl.depotNode)!;
     const hpt = toLocal(ctrl.projection, { lat: nearH.lat, lng: nearH.lng });
-    expect(Math.hypot(depot.x - hpt.x, depot.y - hpt.y)).toBeLessThan(150);
+    expect(Math.hypot(depot.x - hpt.x, depot.y - hpt.y)).toBeLessThan(1);
+
+    // Rule 1: every simulated unit has a home hospital on this network, and
+    // the dispatched unit is based at the hospital it departed from.
+    const unit = ctrl.unitById(res.ambulanceId!)!;
+    expect(unit).toBeTruthy();
+    expect(unit.homeHospitalId).toBe(res.dispatchHospital!.id);
+    expect(unit.available).toBe(false);
+    const homeNode = ctrl.graph.nodesById.get(unit.homeNode)!;
+    expect(Math.hypot(homeNode.x - hpt.x, homeNode.y - hpt.y)).toBeLessThan(1);
   });
 });
 

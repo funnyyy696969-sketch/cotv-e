@@ -2,6 +2,13 @@
 node_modules
 dist
 
+# local verification screenshots and test artifacts
+artifacts/
+
+# Python bytecode caches
+__pycache__/
+*.pyc
+
 # Convex generated types (regenerate with: bun convex dev --once)
 src/convex/_generated
 

@@ -3,7 +3,7 @@ import * as THREE from "three";
 import { useFrame } from "@react-three/fiber";
 import { getController } from "@/lib/cotve/simulation";
 import { edgePoseAt } from "@/lib/cotve/network";
-import { buildingPalette } from "@/lib/cotve/config";
+import { buildingPalette, trafficSettings } from "@/lib/cotve/config";
 import { triangulateRing } from "@/lib/cotve/triangulate";
 import { useSimStore } from "@/lib/cotve/store";
 import type { BuildingFootprint, RoadGraph, VehicleKind } from "@/lib/cotve/types";
@@ -29,6 +29,14 @@ const SIGNAL_COLORS = {
   red: new THREE.Color("#ef4444"),
   off: new THREE.Color("#14181f"),
 };
+
+/** Lateral offset (m) of the left-hand lane centre from the road centreline.
+ * India drives on the left: each directed edge's vehicles keep to the left of
+ * their travel direction, so the two directions of a two-way road use
+ * separate visible lanes instead of overlapping head-on. */
+function laneOffsetFor(kind: string): number {
+  return Math.min(2.4, Math.max(0.95, (ROAD_WIDTH[kind] ?? 4) * 0.26));
+}
 
 // per-kind vehicle dimensions: [length(x), height(y), width(z)]
 const VEH_DIMS: Record<VehicleKind, [number, number, number]> = {
@@ -237,7 +245,7 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
   const blockVersion = useSimStore((s) => s.blockVersion);
 
   const segs = useMemo(() => buildSubSegs(graph), [graph]);
-  // real OSM footprints (clearly-labeled synthetic on the demo grid)
+  // real OSM building footprints projected into the shared road-graph frame
   const building = useMemo(() => buildBuildingsGeometry(ctrl.buildings), [ctrl.buildings]);
   const heads = useMemo(() => buildSignalHeads(graph), [graph]);
   // accident markers: midpoints of blocked edges (SIMULATED, labeled in HUD)
@@ -325,15 +333,16 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
     }
     if (laneRef.current) {
       segs.forEach((s, i) => {
-        if (!s.major || s.blocked) {
+        if (s.blocked) {
           tmpM.makeScale(0, 0, 0);
         } else {
+          // centre line on every two-way road (thicker on main roads)
           const mx = (s.ax + s.bx) / 2;
           const mz = (s.az + s.bz) / 2;
           const ang = Math.atan2(s.bz - s.az, s.bx - s.ax);
           tmpQ.setFromAxisAngle(E_UP, -ang);
           tmpV.set(mx, 0.14, mz);
-          tmpS.set(s.len, 0.02, 0.18);
+          tmpS.set(s.len, 0.02, s.major ? 0.18 : 0.1);
           tmpM.compose(tmpV, tmpQ, tmpS);
         }
         laneRef.current.setMatrixAt(i, tmpM);
@@ -454,21 +463,29 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
     const live = ctrl.live;
     const t = clock.elapsedTime;
 
-    // vehicles along REAL edge geometry, per-kind size + colour + cabin
+    // vehicles along REAL edge geometry, per-kind size + colour + cabin.
+    // Each vehicle sits in the left-hand lane of its travel direction, so
+    // both directions of a two-way road are visible side by side.
     if (vehRef.current && live.vehicles) {
-      live.vehicles.forEach((v, i) => {
-        if (i >= vehRef.current.count) return;
+      const vs = live.vehicles;
+      const cap = vehRef.current.instanceMatrix.count;
+      const n = Math.min(vs.length, cap);
+      for (let i = 0; i < n; i++) {
+        const v = vs[i];
         const e = ctrl.graph.edgesById.get(v.edgeId);
         if (!e) {
           tmpM.makeScale(0, 0, 0);
           vehRef.current.setMatrixAt(i, tmpM);
           if (cabRef.current) cabRef.current.setMatrixAt(i, tmpM);
-          return;
+          continue;
         }
         const pose = edgePoseAt(e, v.pos);
         const dim = VEH_DIMS[v.kind] ?? VEH_DIMS.car;
+        const lane = laneOffsetFor(e.highwayType);
+        const lx = pose.x - Math.sin(pose.heading) * lane;
+        const lz = pose.y + Math.cos(pose.heading) * lane;
         tmpQ.setFromAxisAngle(E_UP, -pose.heading);
-        tmpV.set(pose.x, dim[1] / 2 + 0.2, pose.y);
+        tmpV.set(lx, dim[1] / 2 + 0.2, lz);
         tmpS.set(dim[0], dim[1], dim[2]);
         tmpM.compose(tmpV, tmpQ, tmpS);
         vehRef.current.setMatrixAt(i, tmpM);
@@ -478,13 +495,16 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
           if (!cab) {
             tmpM.makeScale(0, 0, 0);
           } else {
-            tmpV.set(pose.x, cab[3] + cab[1] / 2, pose.y);
+            tmpV.set(lx, cab[3] + cab[1] / 2, lz);
             tmpS.set(cab[0], cab[1], cab[2]);
             tmpM.compose(tmpV, tmpQ, tmpS);
           }
           cabRef.current.setMatrixAt(i, tmpM);
         }
-      });
+      }
+      // draw only the vehicles that exist right now
+      vehRef.current.count = n;
+      if (cabRef.current) cabRef.current.count = n;
       vehRef.current.instanceMatrix.needsUpdate = true;
       if (vehRef.current.instanceColor) vehRef.current.instanceColor.needsUpdate = true;
       if (cabRef.current) cabRef.current.instanceMatrix.needsUpdate = true;
@@ -494,7 +514,13 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
     const a = live.ambulance;
     if (a && ambRef.current) {
       ambRef.current.visible = true;
-      ambRef.current.position.set(a.x, 0, a.y);
+      const ae = a.edgeId !== null ? ctrl.graph.edgesById.get(a.edgeId) : null;
+      const alane = ae ? laneOffsetFor(ae.highwayType) : 0;
+      ambRef.current.position.set(
+        a.x - Math.sin(a.heading) * alane,
+        0,
+        a.y + Math.cos(a.heading) * alane,
+      );
       ambRef.current.rotation.y = -a.heading;
       const blink = Math.sin(t * 9) > 0;
       lightRedRef.current.color.set(blink ? "#ef4444" : "#3a0d0d");
@@ -685,11 +711,11 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
       </instancedMesh>
 
       {/* normal traffic: body + dark glass cabin */}
-      <instancedMesh ref={vehRef} args={[undefined, undefined, Math.max(ctrl.traffic?.vehicles.length ?? 0, 1)]} frustumCulled={false}>
+      <instancedMesh ref={vehRef} args={[undefined, undefined, Math.max(trafficSettings.vehicleCount, 1)]} frustumCulled={false}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial />
       </instancedMesh>
-      <instancedMesh ref={cabRef} args={[undefined, undefined, Math.max(ctrl.traffic?.vehicles.length ?? 0, 1)]} frustumCulled={false}>
+      <instancedMesh ref={cabRef} args={[undefined, undefined, Math.max(trafficSettings.vehicleCount, 1)]} frustumCulled={false}>
         <boxGeometry args={[1, 1, 1]} />
         <meshBasicMaterial color={C_VEH_GLASS} />
       </instancedMesh>

@@ -140,6 +140,18 @@ export interface HospitalCandidate {
   scores?: HospitalScores;
   /** road-access point on the network (set during dispatch) */
   access?: RoadSnap | null;
+  /** SIMULATED ambulance roster home-based at this facility */
+  ambulanceIds?: string[];
+  /** SIMULATED units currently available here */
+  availableAmbulanceCount?: number;
+  /** treatment-compatibility verdict against the patient's requirement */
+  treatment?: {
+    required: string;
+    eligible: boolean;
+    level: "verified" | "emergency-department" | "general" | "unverified" | "none";
+    reason: string;
+    matched: string[];
+  };
 }
 
 export interface HospitalScores {
@@ -152,7 +164,14 @@ export interface HospitalScores {
   notes: string[];
 }
 
-export type RoutingMode = "ppo" | "ppo-quicktrained" | "fallback-astar" | "dijkstra" | "astar";
+export type RoutingMode =
+  | "ppo"
+  | "ppo-quicktrained"
+  | "fallback-astar"
+  | "dijkstra"
+  | "astar"
+  /** A* minimising actual OSM road distance — the ambulance's route */
+  | "astar-distance";
 
 export interface PlannedRoute {
   nodePath: number[];
@@ -233,6 +252,25 @@ export interface SimEvent {
   message: string;
 }
 
+/** Everything needed to audit one planned route against its graph. */
+export interface RouteDebug {
+  leg: "to-patient" | "to-hospital" | "return";
+  mode: RoutingMode;
+  startNode: number;
+  destNode: number;
+  start: LatLng;
+  destination: LatLng;
+  /** sum of the real OSM segment lengths traversed, metres */
+  roadDistanceM: number;
+  /** geodesic distance between the two snapped points, metres */
+  straightLineM: number;
+  nodeCount: number;
+  /** roadDistanceM / straightLineM (>= 1) */
+  detourFactor: number;
+  /** complete A* node sequence start -> destination */
+  nodes: number[];
+}
+
 export interface LegMetrics {
   distance: number;
   travelTime: number;
@@ -271,10 +309,37 @@ export interface TripMetrics {
   criticality: Criticality;
 }
 
+export type UnitStatus =
+  | "at-hospital"
+  | "en-route-patient"
+  | "on-scene"
+  | "transporting"
+  | "returning";
+
+/** One ambulance as the map/roster sees it — position always comes from the
+ * simulation unit itself, so there is exactly ONE source of truth. */
+export interface AmbulanceView {
+  id: string;
+  type: "BLS" | "ALS" | "MICU";
+  homeHospitalId: string;
+  homeHospitalName: string;
+  lat: number;
+  lng: number;
+  speed: number;
+  waiting: boolean;
+  available: boolean;
+  status: UnitStatus;
+  emergencyId: string | null;
+  leg: "to-patient" | "to-hospital" | "return" | null;
+}
+
 export interface LiveFrame {
   t: number;
   phase: SimPhase;
+  /** the ambulance the 3D screens follow (active run) */
   ambulance: AmbulanceState | null;
+  /** every simulated ambulance on the shared road network */
+  ambulances: AmbulanceView[];
   vehicles: VehicleState[];
   signals: Map<number, SignalState>;
   routeEdgeIds: number[];

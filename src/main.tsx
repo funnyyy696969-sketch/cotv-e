@@ -9,9 +9,14 @@ import { BrowserRouter, Route, Routes, useLocation } from "react-router";
 import "./index.css";
 
 // Lazy load route components for better code splitting
-const Landing = lazy(() => import("./pages/Landing.tsx"));
+const StudioShell = lazy(() => import("./components/cotve/studio/StudioShell.tsx"));
+const StudioDashboard = lazy(() => import("./pages/StudioDashboard.tsx"));
+const StudioSimulation = lazy(() => import("./pages/StudioSimulation.tsx"));
+const StudioResults = lazy(() => import("./pages/StudioResults.tsx"));
+const StudioHistory = lazy(() => import("./pages/StudioHistory.tsx"));
+const StudioDatabase = lazy(() => import("./pages/StudioDatabase.tsx"));
+const StudioComparison = lazy(() => import("./pages/StudioComparison.tsx"));
 const AuthPage = lazy(() => import("./pages/Auth.tsx"));
-const Dispatch = lazy(() => import("./pages/Dispatch.tsx"));
 const NotFound = lazy(() => import("./pages/NotFound.tsx"));
 
 // Simple loading fallback for route transitions
@@ -118,13 +123,20 @@ createRoot(document.getElementById("root")!).render(
           <RouteSyncer />
           <Suspense fallback={<RouteLoading />}>
             <Routes>
-              <Route path="/" element={<Landing />} />
               <Route
                 path="/auth"
-                element={<AuthPage redirectAfterAuth="/dispatch" />}
+                element={<AuthPage redirectAfterAuth="/dashboard" />}
               />
-              <Route path="/dispatch" element={<Dispatch />} />
-              <Route path="/dashboard" element={<Dispatch />} />
+              <Route element={<StudioShell />}>
+                <Route path="/" element={<StudioDashboard />} />
+                <Route path="/dashboard" element={<StudioDashboard />} />
+                <Route path="/simulation" element={<StudioSimulation />} />
+                <Route path="/results" element={<StudioResults />} />
+                <Route path="/history" element={<StudioHistory />} />
+                <Route path="/database" element={<StudioDatabase />} />
+                <Route path="/comparison" element={<StudioComparison />} />
+                <Route path="/dispatch" element={<StudioSimulation />} />
+              </Route>
               <Route path="*" element={<NotFound />} />
             </Routes>
           </Suspense>

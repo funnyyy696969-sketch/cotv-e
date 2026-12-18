@@ -1,4 +1,4 @@
-import { emergencyRules, settings, makeRng, type EmergencyKindLabel } from "./config";
+import { emergencyRules, settings, type EmergencyKindLabel } from "./config";
 import { haversineM } from "./geo";
 import type { HospitalCandidate, HospitalScores } from "./types";
 
@@ -28,6 +28,131 @@ export function classifyEmergency(input: string): EmergencyKindLabel {
     if (row.words.some((w) => s.includes(w))) return row.kind;
   }
   return "general";
+}
+
+/** What the patient actually needs, derived from the emergency type. This is
+ * the input of the compatibility check — NOT a diagnosis. */
+export interface RequiredTreatment {
+  key: EmergencyKindLabel;
+  label: string;
+  /** capability keywords that count as verified treatment capability */
+  capabilities: string[];
+  note: string;
+}
+
+export const REQUIRED_TREATMENTS: Record<EmergencyKindLabel, RequiredTreatment> = {
+  cardiac: {
+    key: "cardiac",
+    label: "Cardiology / emergency cardiac care",
+    capabilities: ["cardio", "cardi", "heart"],
+    note: "Cardiac capability must be verified in the hospital's OSM tags.",
+  },
+  stroke: {
+    key: "stroke",
+    label: "Neurology / stroke care",
+    capabilities: ["neuro", "stroke", "brain"],
+    note: "Neurology capability must be verified in the hospital's OSM tags.",
+  },
+  trauma: {
+    key: "trauma",
+    label: "Trauma / orthopaedic surgery",
+    capabilities: ["trauma", "traumatology", "orthop", "surgery", "surgical"],
+    note: "Trauma capability must be verified in the hospital's OSM tags.",
+  },
+  bleeding: {
+    key: "bleeding",
+    label: "Emergency surgery / trauma care",
+    capabilities: ["trauma", "surgery", "surgical", "haematolog", "hematolog"],
+    note: "Surgical/trauma capability must be verified in the hospital's OSM tags.",
+  },
+  respiratory: {
+    key: "respiratory",
+    label: "Pulmonology / respiratory care",
+    capabilities: ["pulmo", "respir", "lung", "thorax"],
+    note: "Respiratory capability must be verified in the hospital's OSM tags.",
+  },
+  general: {
+    key: "general",
+    label: "General emergency care",
+    capabilities: [],
+    note: "No specialist capability required — any emergency-capable hospital qualifies.",
+  },
+};
+
+export function requiredTreatment(kind: EmergencyKindLabel): RequiredTreatment {
+  return REQUIRED_TREATMENTS[kind];
+}
+
+/** Typed capability keywords actually declared in the facility's OSM tags. */
+export function verifiedCapabilities(cand: HospitalCandidate): string[] {
+  const out = new Set<string>();
+  for (const s of cand.specialties) out.add(s.toLowerCase());
+  for (const key of ["healthcare:specialty", "speciality", "healthcare:specialities", "healthcare"]) {
+    const v = cand.tags[key];
+    if (!v) continue;
+    for (const part of v.split(/[;,\s]+/)) if (part) out.add(part.toLowerCase());
+  }
+  if (cand.tags.amenity) out.add(cand.tags.amenity.toLowerCase());
+  return [...out];
+}
+
+/**
+ * HARD treatment-compatibility check (Rule 4).
+ *
+ * A hospital is eligible only when the patient's required capability is
+ * actually declared in its OSM tags. A nearby hospital WITHOUT that
+ * capability is rejected — it is never stretched into the destination.
+ *
+ * A confirmed emergency department (`emergency=yes`) is accepted as the
+ * second tier for specialist emergencies: it can receive and stabilise the
+ * patient, but the log/UI states that the specialty itself is unverified.
+ * Facilities with no capability tags at all are "unknown" and are NOT
+ * eligible, because claiming they can treat a cardiac emergency would be a
+ * fabricated capability.
+ */
+export function checkTreatmentCompatibility(
+  cand: HospitalCandidate,
+  kind: EmergencyKindLabel,
+): NonNullable<HospitalCandidate["treatment"]> {
+  const req = requiredTreatment(kind);
+  if (kind === "general") {
+    return {
+      required: req.label,
+      eligible: true,
+      level: "general",
+      reason: "General emergency care requested — no specialist capability required.",
+      matched: [],
+    };
+  }
+  const caps = verifiedCapabilities(cand);
+  const matched = caps.filter((c) => req.capabilities.some((k) => c.includes(k)));
+  if (matched.length > 0) {
+    return {
+      required: req.label,
+      eligible: true,
+      level: "verified",
+      reason: `Verified ${req.label} capability in OSM tags (${matched.join(", ")}).`,
+      matched,
+    };
+  }
+  if (cand.hasEmergencyTag === true) {
+    return {
+      required: req.label,
+      eligible: true,
+      level: "emergency-department",
+      reason: `No verified ${req.label.toLowerCase()} tag, but OSM confirms an emergency department — accepted as a receiving facility (specialty unverified).`,
+      matched: [],
+    };
+  }
+  return {
+    required: req.label,
+    eligible: false,
+    level: "none",
+    reason: cand.hasEmergencyTag === false
+      ? `OSM tags say this facility has NO emergency service, and no ${req.label.toLowerCase()} capability — not eligible.`
+      : `No verified ${req.label.toLowerCase()} capability and no confirmed emergency department in OSM tags — not eligible.`,
+    matched: [],
+  };
 }
 
 export function parseOverpassHospitals(
@@ -79,28 +204,6 @@ export function parseOverpassHospitals(
     });
   }
   return out;
-}
-
-/** Demonstration hospitals (used ONLY when Overpass is unreachable). */
-export function demoHospitals(center: { lat: number; lng: number }): HospitalCandidate[] {
-  const rng = makeRng(11);
-  const specs: { name: string; dLat: number; dLng: number; emergency: boolean | "unknown"; specialties: string[] }[] = [
-    { name: "City General Hospital (demo)", dLat: 0.018, dLng: 0.012, emergency: true, specialties: ["emergency", "cardiology", "trauma"] },
-    { name: "Riverside Medical Center (demo)", dLat: -0.014, dLng: 0.02, emergency: true, specialties: ["emergency"] },
-    { name: "Northside Clinic (demo)", dLat: 0.008, dLng: -0.017, emergency: "unknown", specialties: [] },
-  ];
-  return specs.map((s, i) => ({
-    id: `demo/${i}`,
-    name: s.name,
-    lat: center.lat + s.dLat + (rng() - 0.5) * 0.002,
-    lng: center.lng + s.dLng + (rng() - 0.5) * 0.002,
-    osmType: "node" as const,
-    tags: { amenity: "hospital", name: s.name, ...(s.emergency === true ? { emergency: "yes" } : {}) },
-    hasEmergencyTag: s.emergency,
-    specialties: s.specialties,
-    dataCompleteness: 0.5,
-    demo: true,
-  }));
 }
 
 /** Score one candidate against the emergency type. All unknowns are neutral. */

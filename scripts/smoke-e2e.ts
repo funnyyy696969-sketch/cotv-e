@@ -3,7 +3,7 @@
  * CoTV-E end-to-end smoke test (v2 — map-aligned engine).
  *
  *   bun scripts/smoke-e2e.ts          # demo grid (offline)
- *   bun scripts/smoke-e2e.ts --osm    # REAL Chennai OSM via live Overpass
+ *   bun scripts/smoke-e2e.ts --osm    # REAL Bengaluru OSM via live Overpass
  *   bun scripts/smoke-e2e.ts --osm --simulate-accident
  *
  * Runs the REAL dispatch pipeline (runDispatchFlow) with live fetches,
@@ -131,9 +131,9 @@ async function osmDeps(lat: number, lng: number, radiusM: number) {
 async function main() {
   const useOsm = process.argv.includes("--osm");
   const simulateAccident = process.argv.includes("--simulate-accident");
-  const patient = { lat: 13.0418, lng: 80.2341 }; // T. Nagar, Chennai
+  const patient = { lat: 12.9757, lng: 77.6050 }; // MG Road, Bengaluru
 
-  console.log(`=== CoTV-E smoke E2E v2 (${useOsm ? "REAL Chennai OSM" : "demo grid"}) ===\n`);
+  console.log(`=== CoTV-E smoke E2E v2 (${useOsm ? "REAL Bengaluru OSM" : "demo grid"}) ===\n`);
 
   const deps = useOsm
     ? await osmDeps(patient.lat, patient.lng, 900)

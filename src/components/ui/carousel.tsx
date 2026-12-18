@@ -93,7 +93,9 @@ function Carousel({
 
   React.useEffect(() => {
     if (!api) return
-    onSelect(api)
+    // Deferred so the parent's onSelect state update does not run synchronously
+    // inside the effect (avoids the cascading render the lint rule warns about).
+    queueMicrotask(() => onSelect(api))
     api.on("reInit", onSelect)
     api.on("select", onSelect)
 

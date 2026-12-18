@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import DatasetsPanel from "./DatasetsPanel";
-import { useMutation, useQuery } from "convex/react";
-import { api } from "../../convex/_generated/api";
+import { listTrips, saveTrip } from "@/lib/cotve/localRecords";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -75,10 +74,12 @@ export default function DashboardPanel() {
   const emergencyText = useSimStore((s) => s.emergencyText);
   const training = useSimStore((s) => s.training);
   const networkInfo = useSimStore((s) => s.networkInfo);
+  const routeDebug = useSimStore((s) => s.routeDebug);
   const saved = useSimStore((s) => s.saved);
   const setStore = useSimStore((s) => s.set);
-  const saveSim = useMutation(api.simulations.save);
-  const history = useQuery(api.simulations.listRecent, { limit: 8 });
+  // localStorage read is cheap (≤8 rows) and keeps the list in sync with
+  // trips saved after a run completes
+  const history = listTrips(8);
 
   const ctrl = getController();
   const complete = status?.phase === "complete";
@@ -87,7 +88,7 @@ export default function DashboardPanel() {
   useEffect(() => {
     if (!(complete && !saved && metrics && selected && patient)) return;
     setStore({ saved: true });
-    saveSim({
+    saveTrip({
       emergencyText,
       emergencyKind: classifyKind(emergencyText),
       patientLat: patient.lat,
@@ -105,7 +106,7 @@ export default function DashboardPanel() {
       signalActivations: metrics.signalActivations,
       ppoEpisodes: metrics.ppoEpisodes,
       metrics,
-    }).catch(() => undefined);
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [complete, saved]);
 
@@ -211,13 +212,13 @@ export default function DashboardPanel() {
       </CardHeader>
       <CardContent className="flex-1 overflow-hidden">
         <Tabs value={tab} onValueChange={setTab} className="flex h-full flex-col">
-          <TabsList className="grid w-full grid-cols-6">
-            <TabsTrigger value="status">Status</TabsTrigger>
-            <TabsTrigger value="metrics">Metrics</TabsTrigger>
-            <TabsTrigger value="hospitals">Hospitals</TabsTrigger>
-            <TabsTrigger value="datasets">Datasets</TabsTrigger>
-            <TabsTrigger value="log">Log</TabsTrigger>
-            <TabsTrigger value="history">History</TabsTrigger>
+          <TabsList className="flex w-full items-center gap-0.5 overflow-x-auto">
+            <TabsTrigger value="status" className="px-2 text-[11.5px]">Status</TabsTrigger>
+            <TabsTrigger value="metrics" className="px-2 text-[11.5px]">Metrics</TabsTrigger>
+            <TabsTrigger value="hospitals" className="px-2 text-[11.5px]">Hospitals</TabsTrigger>
+            <TabsTrigger value="datasets" className="px-2 text-[11.5px]">Datasets</TabsTrigger>
+            <TabsTrigger value="log" className="px-2 text-[11.5px]">Log</TabsTrigger>
+            <TabsTrigger value="history" className="px-2 text-[11.5px]">History</TabsTrigger>
           </TabsList>
 
           <TabsContent value="status" className="mt-3 space-y-1 overflow-y-auto">
@@ -237,6 +238,26 @@ export default function DashboardPanel() {
             <Row label="Patient access distance" value={status?.patientAccessM != null ? `${status.patientAccessM.toFixed(0)} m to road` : "—"} mono />
             <Row label="Blocked roads / reroutes" value={status ? `${status.blockedRoads} / ${status.reroutes}` : "—"} mono />
             <Row label="Routing mode" value={status?.routingMode ?? "—"} />
+            {routeDebug && (
+              <div className="mt-2 rounded-md border border-border bg-muted/40 px-2 py-1.5 text-[11px] leading-snug">
+                <div className="mb-1 flex items-center justify-between font-semibold uppercase tracking-[0.08em] text-muted-foreground">
+                  <span>A* route debug</span>
+                  <span className="font-mono normal-case tracking-normal">{routeDebug.leg}</span>
+                </div>
+                <Row label="Start (lat, lng)" value={`${routeDebug.start.lat.toFixed(6)}, ${routeDebug.start.lng.toFixed(6)}`} mono />
+                <Row label="Destination (lat, lng)" value={`${routeDebug.destination.lat.toFixed(6)}, ${routeDebug.destination.lng.toFixed(6)}`} mono />
+                <Row label="Start OSM node" value={String(routeDebug.startNode)} mono />
+                <Row label="Destination OSM node" value={String(routeDebug.destNode)} mono />
+                <Row label="Nodes in route" value={String(routeDebug.nodeCount)} mono />
+                <Row label="Straight-line distance" value={`${routeDebug.straightLineM.toFixed(0)} m`} mono />
+                <Row label="Actual road distance" value={`${routeDebug.roadDistanceM.toFixed(0)} m`} mono />
+                <Row label="Detour factor" value={`×${routeDebug.detourFactor.toFixed(2)}`} mono />
+                <p className="mt-1 break-all font-mono text-[10px] text-muted-foreground">
+                  {routeDebug.nodes.slice(0, 30).join(" → ")}
+                  {routeDebug.nodes.length > 30 ? ` → … (${routeDebug.nodes.length - 30} more)` : ""}
+                </p>
+              </div>
+            )}
             {networkInfo && (
               <p className="mt-2 rounded-md bg-muted/60 px-2 py-1.5 text-[11px] leading-snug text-muted-foreground">{networkInfo}</p>
             )}
@@ -323,7 +344,7 @@ export default function DashboardPanel() {
 
           <TabsContent value="hospitals" className="mt-3 overflow-y-auto">
             {hospitals.length === 0 ? (
-              <p className="pt-6 text-center text-sm text-muted-foreground">Hospitals appear here after dispatch (from OpenStreetMap; demo data is labeled).</p>
+              <p className="pt-6 text-center text-sm text-muted-foreground">Hospitals appear here after dispatch — real OpenStreetMap facilities, filtered by the patient's required treatment capability.</p>
             ) : (
               <Table>
                 <TableHeader>
@@ -373,7 +394,7 @@ export default function DashboardPanel() {
           </TabsContent>
 
           <TabsContent value="history" className="mt-3 overflow-y-auto">
-            {history && history.length > 0 ? (
+            {history.length > 0 ? (
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -385,7 +406,7 @@ export default function DashboardPanel() {
                 </TableHeader>
                 <TableBody>
                   {history.map((h) => (
-                    <TableRow key={h._id}>
+                    <TableRow key={h.id}>
                       <TableCell className="text-xs">{new Date(h.createdAt).toLocaleTimeString()}</TableCell>
                       <TableCell className="max-w-24 truncate text-xs">{h.emergencyText}</TableCell>
                       <TableCell className="max-w-32 truncate text-xs">{h.hospitalName}{h.hospitalDemo ? " (demo)" : ""}</TableCell>
@@ -395,7 +416,7 @@ export default function DashboardPanel() {
                 </TableBody>
               </Table>
             ) : (
-              <p className="pt-6 text-center text-sm text-muted-foreground">Completed trips are stored in Convex and listed here.</p>
+              <p className="pt-6 text-center text-sm text-muted-foreground">Completed trips are stored in this browser and listed here.</p>
             )}
           </TabsContent>
         </Tabs>

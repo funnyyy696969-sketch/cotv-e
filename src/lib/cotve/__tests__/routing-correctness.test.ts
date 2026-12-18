@@ -22,7 +22,7 @@ import { toLatLng } from "../geo";
 import { closestNodeTo } from "../baselines";
 import type { HospitalCandidate, LatLng } from "../types";
 
-const center = { lat: 13.0827, lng: 80.2707 };
+const center = { lat: 12.9716, lng: 77.5946 }; // Bengaluru centre
 const P = (lat: number, lng: number, id: number) => ({ id, lat, lng });
 
 const TEST_HOSPITAL = (lat: number, lng: number): HospitalCandidate => ({
@@ -92,8 +92,11 @@ describe("Test 2: road geometry following", () => {
     let maxDev = 0;
     for (let i = 0; i < 20000 && ctrl.phase !== "complete" && ctrl.phase !== "error"; i++) {
       ctrl.tick(0.05);
-      const a = ctrl.ambulance!;
-      const poly = routePolyline(ctrl.graph, ctrl.currentRoute!.edgeIds);
+      const a = ctrl.ambulance;
+      // after the patient is delivered the unit drives the return leg home and
+      // then clears its route — stop following it at that point
+      if (!a || !ctrl.currentRoute) break;
+      const poly = routePolyline(ctrl.graph, ctrl.currentRoute.edgeIds);
       if (poly.length > 1) maxDev = Math.max(maxDev, distToPolyline(poly, a.x, a.y));
     }
     expect(ctrl.phase).toBe("complete");

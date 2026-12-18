@@ -96,6 +96,8 @@ export default defineConfig({
     // Bind to all interfaces so the browser runtime's server-ready event fires.
     host: true,
     port: 5173,
+    // Allow the hosted preview hosts (rotating subdomains) to load the dev server.
+    allowedHosts: [".freebuff.site", ".agent37.app"],
     // Keep HMR on, but disable full-screen error overlay
     hmr: {
       overlay: false,

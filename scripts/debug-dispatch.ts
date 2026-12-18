@@ -42,13 +42,23 @@ const patient: LatLng = {
   lng: Number(arg("--lng") ?? 77.209),
 };
 
+interface OverpassEl {
+  type: string;
+  id: number;
+  lat?: number;
+  lon?: number;
+  center?: { lat: number; lon: number };
+  tags?: Record<string, string>;
+  geometry?: { lat: number; lon: number }[];
+}
+
 const ENDPOINTS = [
   "https://overpass-api.de/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
 ];
 const ROAD_TYPES = "motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street";
 
-async function overpass(q: string, label: string): Promise<{ elements: any[]; ms: number; via: string }> {
+async function overpass(q: string, label: string): Promise<{ elements: OverpassEl[]; ms: number; via: string }> {
   let lastErr: Error | null = null;
   for (let round = 0; round < 2; round++) {
     for (const url of ENDPOINTS) {
@@ -60,7 +70,7 @@ async function overpass(q: string, label: string): Promise<{ elements: any[]; ms
           body: `data=${encodeURIComponent(q)}`,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as { elements: any[] };
+        const data = (await res.json()) as { elements: OverpassEl[] };
         console.log(`  query "${label}": ${data.elements.length} elements in ${Date.now() - t0} ms (${new URL(url).host}, round ${round + 1})`);
         return { elements: data.elements, ms: Date.now() - t0, via: url };
       } catch (e) {
@@ -72,8 +82,6 @@ async function overpass(q: string, label: string): Promise<{ elements: any[]; ms
   }
   throw lastErr ?? new Error("overpass failed");
 }
-
-interface RawWayLocal { pts: LocalPt[] }
 
 async function main() {
   console.log(`=== CoTV-E dispatch diagnostic @ ${patient.lat}, ${patient.lng} ===\n`);
@@ -91,8 +99,8 @@ async function main() {
 
   const hospOldQ = `[out:json][timeout:25];(node["amenity"~"^(hospital|clinic)$"](around:6000,${patient.lat},${patient.lng});way["amenity"~"^(hospital|clinic)$"](around:6000,${patient.lat},${patient.lng}););out center tags;`;
   const hospNewQ = `[out:json][timeout:25];(node["amenity"~"^(hospital|clinic)$"](around:6000,${patient.lat},${patient.lng});way["amenity"~"^(hospital|clinic)$"](around:6000,${patient.lat},${patient.lng});node["healthcare"~"^(hospital|clinic)$"](around:6000,${patient.lat},${patient.lng});way["healthcare"~"^(hospital|clinic)$"](around:6000,${patient.lat},${patient.lng}););out center tags;`;
-  let hospOld: any[] = [];
-  let hospNew: any[] = [];
+  let hospOld: OverpassEl[] = [];
+  let hospNew: OverpassEl[] = [];
   try {
     hospOld = (await overpass(hospOldQ, "hospitals (amenity-only, legacy query)")).elements;
   } catch (e) {
@@ -103,7 +111,7 @@ async function main() {
   } catch {
     /* reported below */
   }
-  const key = (el: any) => `${el.type}/${el.id}`;
+  const key = (el: OverpassEl) => `${el.type}/${el.id}`;
   const oldKeys = new Set(hospOld.map(key));
   const missed = hospNew.filter((el) => !oldKeys.has(key(el)));
   const missedHealthcareOnly = missed.filter((el) => (el.tags?.amenity ?? "") === "" && (el.tags?.healthcare ?? "") !== "");
@@ -133,7 +141,7 @@ async function main() {
       const lanes = tags.lanes ? Number.parseInt(tags.lanes, 10) : null;
       return {
         id: el.id,
-        nodes: el.geometry.map((pt: any, i: number) => ({ id: i, lat: pt.lat, lng: pt.lon })),
+        nodes: (el.geometry ?? []).map((pt, i: number) => ({ id: i, lat: pt.lat, lng: pt.lon })),
         oneway: tags.oneway === "yes" || tags.oneway === "1",
         type: tags.highway ?? "residential",
         maxspeed: null as number | null,
@@ -260,7 +268,7 @@ async function main() {
   const projRaw = makeProjection(patient);
   const rawSegs: [LocalPt, LocalPt][] = [];
   for (const el of rawWays) {
-    const pts: LocalPt[] = el.geometry.map((pt: any) => toLocal(projRaw, { lat: pt.lat, lng: pt.lon }));
+    const pts: LocalPt[] = (el.geometry ?? []).map((pt) => toLocal(projRaw, { lat: pt.lat, lng: pt.lon }));
     for (let i = 1; i < pts.length; i++) rawSegs.push([pts[i - 1], pts[i]]);
   }
   const distToRaw = (p: LocalPt): number => {

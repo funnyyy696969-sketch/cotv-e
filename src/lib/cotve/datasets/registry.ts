@@ -123,13 +123,13 @@ export const CITYFLOW_V2: DatasetEntry = {
 export const DATASETS: DatasetEntry[] = [IDD, CITYFLOW_V2];
 
 /** Study city for all OSM work — set by the user, not invented. */
-export const STUDY_CITY = "Chennai, India";
-export const STUDY_CITY_CENTER = { lat: 13.0827, lng: 80.2707 };
+export const STUDY_CITY = "Bengaluru, India";
+export const STUDY_CITY_CENTER = { lat: 12.9716, lng: 77.5946 };
 
-/** Overpass query hints used for the Chennai context fetch. */
+/** Overpass query hints used for the city context fetch (Bengaluru). */
 export const CITY_CONTEXT_QUERY = `
 [out:json][timeout:60];
-area["name"="Chennai"]["admin_level"="5"]->.a;
+area["name"="Bengaluru"]["boundary"="administrative"]->.a;
 (
   node["amenity"="hospital"](area.a);
   node["highway"="traffic_signals"](area.a);

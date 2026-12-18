@@ -10,7 +10,7 @@
  *  - VERIFIES actually-downloaded IDD / CityFlowV2 data on disk: real files,
  *    real structure checks, real counts. Missing required files abort
  *    verification with a clear report — no substitute files are generated.
- *  - With --osm, performs a REAL Overpass query for Chennai-wide hospitals
+ *  - With --osm, performs a REAL Overpass query for Bengaluru-wide hospitals
  *    and traffic-signal nodes and writes a manifest with live counts.
  *  - Writes data/datasets/manifest.json recording everything above.
  *
@@ -206,20 +206,20 @@ async function verifyCityFlow(root: string, report: string[]): Promise<boolean> 
   return ok;
 }
 
-// ---------------- real Overpass: Chennai citywide context ----------------
+// ---------------- real Overpass: Bengaluru citywide context ----------------
 
-async function fetchChennaiContext(): Promise<Record<string, unknown> | null> {
+async function fetchCityContext(): Promise<Record<string, unknown> | null> {
   // try several REAL query variants in order; accept a variant only when it
   // returns a plausible number of elements (>50) — an empty successful
   // response is treated as a failed variant, not as a zero result.
   const variants: [string, string][] = [
-    // exact Chennai district/city boundary (any admin level)
-    ["city-boundary", `[out:json][timeout:90];area["name"="Chennai"]["boundary"="administrative"]->.a;
+    // exact Bengaluru city boundary (any admin level)
+    ["city-boundary", `[out:json][timeout:90];area["name"="Bengaluru"]["boundary"="administrative"]->.a;
 ( node["amenity"="hospital"](area.a); node["highway"="traffic_signals"](area.a); );
 out body;`],
-    // Chennai corporation bounding box
+    // Bengaluru city bounding box (used when the area query is unavailable)
     ["bbox-fallback", `[out:json][timeout:90];
-( node["amenity"="hospital"](12.95,80.10,13.30,80.40); node["highway"="traffic_signals"](12.95,80.10,13.30,80.40); );
+( node["amenity"="hospital"](12.83,77.45,13.14,77.78); node["highway"="traffic_signals"](12.83,77.45,13.14,77.78); );
 out body;`],
   ];
   let data: { elements: { type: string; id: number; lat: number; lon: number; tags?: Record<string, string> }[] } | null = null;
@@ -301,10 +301,10 @@ async function main() {
   if (runOsm) {
     console.log(`\n=== Real OSM context for ${STUDY_CITY} (Overpass, live) ===`);
     try {
-      const ctx = await fetchChennaiContext();
+      const ctx = await fetchCityContext();
       manifest.osm = ctx;
       console.log(`hospitals: ${ctx.counts.hospitals}, traffic signals: ${ctx.counts.trafficSignals}`);
-      await writeFile(path.join(OUT_DIR, "osm-chennai.json"), JSON.stringify(ctx, null, 2));
+      await writeFile(path.join(OUT_DIR, "osm-bengaluru.json"), JSON.stringify(ctx, null, 2));
     } catch (e) {
       console.error(`OSM fetch FAILED: ${String(e)} — manifest records the failure, no fabricated counts.`);
       manifest.osm = { error: String(e), fetchedAt: new Date().toISOString() };

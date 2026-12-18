@@ -17,7 +17,7 @@ import { makeProjection, toLocal } from "../geo";
 import { astar } from "../baselines";
 import type { HospitalCandidate, LatLng } from "../types";
 
-const center: LatLng = { lat: 13.0827, lng: 80.2707 };
+const center: LatLng = { lat: 12.9716, lng: 77.5946 }; // Bengaluru centre
 
 function TEST_HOSPITAL(id: string, name: string, lat: number, lng: number): HospitalCandidate {
   return {

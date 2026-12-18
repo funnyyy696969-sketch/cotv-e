@@ -5,7 +5,7 @@ import { IDD, CITYFLOW_V2, DATASETS, STUDY_CITY } from "../datasets/registry";
 
 describe("real OSM traffic-signal locations", () => {
   it("marks nodes carrying a real highway=traffic_signals tag as signalized with source 'osm'", () => {
-    const center = { lat: 13.0827, lng: 80.2707 }; // Chennai
+    const center = { lat: 12.9716, lng: 77.5946 }; // Bengaluru centre
     const p = (lat: number, lng: number, id: number) => ({ id, lat, lng });
     const raw: RawOsmNetwork = {
       ways: [
@@ -28,7 +28,7 @@ describe("real OSM traffic-signal locations", () => {
   });
 
   it("demo grids still produce inferred signals, labeled as inferred", () => {
-    const g = generateDemoGrid({ lat: 13.0827, lng: 80.2707 }).graph;
+    const g = generateDemoGrid({ lat: 12.9716, lng: 77.5946 }).graph;
     const sig = g.nodes.filter((n) => n.signalized);
     expect(sig.length).toBeGreaterThan(0);
     for (const n of sig) expect(n.signalSource).toBe("inferred");
@@ -82,7 +82,7 @@ describe("dataset registry honesty", () => {
     expect(CITYFLOW_V2.vehicleClasses.join(" ").toLowerCase()).toContain("identity");
   });
   it("records the user-selected study city", () => {
-    expect(STUDY_CITY).toContain("Chennai");
+    expect(STUDY_CITY).toContain("Bengaluru");
     expect(DATASETS.length).toBe(2);
   });
 });

@@ -8,7 +8,12 @@ export interface PathResult {
   distance: number; // meters
 }
 
-function finish(graph: RoadGraph, edgeChain: number[], start: number): PathResult {
+function finish(
+  graph: RoadGraph,
+  edgeChain: number[],
+  start: number,
+  costOf: (e: RoadGraph["edges"][number]) => number,
+): PathResult {
   const nodePath = [start];
   let distance = 0;
   let cost = 0;
@@ -16,7 +21,7 @@ function finish(graph: RoadGraph, edgeChain: number[], start: number): PathResul
     const e = graph.edgesById.get(id)!;
     nodePath.push(e.to);
     distance += e.length;
-    cost += edgeTravelTime(e);
+    cost += costOf(e);
   }
   return { nodePath, edgeIds: edgeChain, cost, distance };
 }
@@ -52,7 +57,7 @@ export function dijkstra(graph: RoadGraph, start: number, goal: number): PathRes
         cur = prevE.get(cur)!;
       }
       chain.reverse();
-      return finish(graph, chain, start);
+      return finish(graph, chain, start, edgeTravelTime);
     }
     for (const nId of graph.out.get(e.to) ?? []) {
       const n = graph.edgesById.get(nId)!;
@@ -69,15 +74,26 @@ export function dijkstra(graph: RoadGraph, start: number, goal: number): PathRes
   return null;
 }
 
-/** Edge-based A* (admissible: euclid / fastest road speed). */
-export function astar(graph: RoadGraph, start: number, goal: number): PathResult | null {
+/**
+ * Edge-based A* on the REAL OSM road graph.
+ *
+ * Generic core used by both cost models below. `g` is the accumulated edge
+ * cost, `f = g + h`, and the queue is kept ordered by `f`. `h` must be
+ * admissible for the chosen cost (never overestimate the remaining cost).
+ * Blocked edges are skipped and real OSM turn restrictions are honoured.
+ *
+ * The parent map is keyed by EDGE id, which makes `came_from` unambiguous at
+ * junctions where the same node can be reached by several roads; the chain is
+ * reversed once at the end to produce start → … → goal.
+ */
+function astarCore(
+  graph: RoadGraph,
+  start: number,
+  goal: number,
+  costOf: (e: RoadGraph["edges"][number]) => number,
+  h: (nodeId: number) => number,
+): PathResult | null {
   if (start === goal) return { nodePath: [start], edgeIds: [], cost: 0, distance: 0 };
-  const goalNode = graph.nodesById.get(goal)!;
-  const maxSpeed = Math.max(...graph.edges.map((e) => e.speedLimit), 1);
-  const h = (nodeId: number) => {
-    const a = graph.nodesById.get(nodeId)!;
-    return Math.hypot(a.x - goalNode.x, a.y - goalNode.y) / maxSpeed;
-  };
   const gE = new Map<number, number>();
   const prevE = new Map<number, number>();
   const done = new Set<number>();
@@ -85,9 +101,10 @@ export function astar(graph: RoadGraph, start: number, goal: number): PathResult
   for (const eId of graph.out.get(start) ?? []) {
     const e = graph.edgesById.get(eId)!;
     if (e.blocked) continue;
-    gE.set(eId, edgeTravelTime(e));
+    const g = costOf(e);
+    gE.set(eId, g);
     prevE.set(eId, -1);
-    pq.push([gE.get(eId)! + h(e.to), eId]);
+    pq.push([g + h(e.to), eId]);
   }
   while (pq.length) {
     pq.sort((a, b) => a[0] - b[0]);
@@ -103,14 +120,14 @@ export function astar(graph: RoadGraph, start: number, goal: number): PathResult
         cur = prevE.get(cur)!;
       }
       chain.reverse();
-      return finish(graph, chain, start);
+      return finish(graph, chain, start, costOf);
     }
     const ge = gE.get(eId)!;
     for (const nId of graph.out.get(e.to) ?? []) {
       const n = graph.edgesById.get(nId)!;
       if (n.blocked || done.has(nId)) continue;
       if (!isTurnAllowed(graph, e, n)) continue;
-      const ng = ge + edgeTravelTime(n);
+      const ng = ge + costOf(n);
       if (ng < (gE.get(nId) ?? Infinity)) {
         gE.set(nId, ng);
         prevE.set(nId, eId);
@@ -119,6 +136,48 @@ export function astar(graph: RoadGraph, start: number, goal: number): PathResult
     }
   }
   return null;
+}
+
+/**
+ * SHORTEST ROAD DISTANCE A* — the ambulance's route planner.
+ *
+ * g_score = actual OSM segment length in metres (no traffic, no congestion,
+ * no priority, no hospital preference, no turn penalty).
+ * h_score = straight-line (projected geodesic) distance to the goal in metres,
+ * which can never exceed the remaining road distance, so it is admissible.
+ * f_score = g_score + h_score. The result is the minimum total road distance.
+ */
+export function astarDistance(graph: RoadGraph, start: number, goal: number): PathResult | null {
+  const gNode = graph.nodesById.get(goal);
+  if (!gNode) return null;
+  return astarCore(
+    graph,
+    start,
+    goal,
+    (e) => e.length,
+    (nodeId) => {
+      const n = graph.nodesById.get(nodeId)!;
+      return Math.hypot(n.x - gNode.x, n.y - gNode.y);
+    },
+  );
+}
+
+/** A* on estimated TRAVEL TIME with live congestion (used only for the
+ * baseline comparison — never for the ambulance's shortest-distance route). */
+export function astar(graph: RoadGraph, start: number, goal: number): PathResult | null {
+  const gNode = graph.nodesById.get(goal);
+  if (!gNode) return null;
+  const maxSpeed = Math.max(...graph.edges.map((e) => e.speedLimit), 1);
+  return astarCore(
+    graph,
+    start,
+    goal,
+    (e) => edgeTravelTime(e),
+    (nodeId) => {
+      const a = graph.nodesById.get(nodeId)!;
+      return Math.hypot(a.x - gNode.x, a.y - gNode.y) / maxSpeed;
+    },
+  );
 }
 
 export function closestNodeTo(graph: RoadGraph, x: number, y: number): number {

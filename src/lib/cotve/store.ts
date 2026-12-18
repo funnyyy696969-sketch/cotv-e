@@ -1,25 +1,31 @@
 import { create } from "zustand";
 import type {
+  AmbulanceView,
   Classification,
   HospitalCandidate,
   LatLng,
-  NetworkSource,
+  RouteDebug,
   SimEvent,
   TripMetrics,
 } from "./types";
 import type { ControllerStatus } from "./simulation";
 import type { QuickTrainResult } from "./ppo";
+import type { EmergencyPoint } from "./emergencies";
+import type { DispatchPlan } from "./dispatchFlow";
 
 export interface UiState {
   patient: LatLng | null;
+  /** emergencies located for this simulation (one is active at a time) */
+  emergencies: EmergencyPoint[];
+  activeEmergencyId: string | null;
   emergencyText: string;
-  networkSource: NetworkSource | null;
   networkInfo: string | null;
   hospitals: HospitalCandidate[];
   hospitalsLoading: boolean;
   hospitalsError: string | null;
+  /** treatment hospital (destination) */
   selectedHospital: HospitalCandidate | null;
-  /** nearest suitable hospital the ambulance departs from (may equal selectedHospital) */
+  /** the dispatched unit's HOME hospital */
   dispatchHospital: HospitalCandidate | null;
   depotLatLng: LatLng | null;
   dispatching: boolean;
@@ -28,15 +34,20 @@ export interface UiState {
   events: SimEvent[];
   training: QuickTrainResult | null;
   routeLatLngs: [number, number][];
+  /** auditable A* numbers for the active route (start/dest nodes, distances) */
+  routeDebug: RouteDebug | null;
   /** patient + hospital ROAD-ACCESS points (lat,lng) for map display */
   patientAccessLatLng: [number, number] | null;
   hospitalAccessLatLng: [number, number] | null;
   /** blocked road polylines (accident scenarios), geometry-true */
   blockedPolys: [number, number][][];
-  /** criticality classification of the current emergency */
   classification: Classification | null;
+  /** live state of EVERY simulated ambulance (hospital-based) */
+  fleet: AmbulanceView[];
+  /** the dispatch plan for the active emergency (requirement 15) */
+  plan: DispatchPlan | null;
   saved: boolean;
-  /** true once a road network has been built (3D scene gate) */
+  /** true once a real road network has been built (3D scene gate) */
   networkReady: boolean;
   /** bumped per dispatch so the 3D scene remounts on a fresh graph */
   simVersion: number;
@@ -47,8 +58,9 @@ export interface UiState {
 
 export const useSimStore = create<UiState>((set) => ({
   patient: null,
+  emergencies: [],
+  activeEmergencyId: null,
   emergencyText: "",
-  networkSource: null,
   networkInfo: null,
   hospitals: [],
   hospitalsLoading: false,
@@ -62,10 +74,13 @@ export const useSimStore = create<UiState>((set) => ({
   events: [],
   training: null,
   routeLatLngs: [],
+  routeDebug: null,
   patientAccessLatLng: null,
   hospitalAccessLatLng: null,
   blockedPolys: [],
   classification: null,
+  fleet: [],
+  plan: null,
   saved: false,
   networkReady: false,
   simVersion: 0,

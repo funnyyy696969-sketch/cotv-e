@@ -15,6 +15,14 @@ type CamMode = "follow" | "elevated" | "top";
 let gCamMode: CamMode = "follow";
 let gZoom = 1;
 
+/** Module-scope setters: components must not assign module globals directly. */
+function setGlobalCamMode(m: CamMode) {
+  gCamMode = m;
+}
+function setGlobalZoom(z: number) {
+  gZoom = z;
+}
+
 function FollowCamera({ modeRef, zoomRef }: { modeRef: React.MutableRefObject<CamMode>; zoomRef: React.MutableRefObject<number> }) {
   const ctrl = getController();
   const { camera } = useThree();
@@ -67,7 +75,7 @@ export default function SimViewAmbulance() {
   const zoomRef = useRef(gZoom);
   const [mode, setMode] = useState<CamMode>(gCamMode);
   const selectMode = (m: CamMode) => {
-    gCamMode = m;
+    setGlobalCamMode(m);
     modeRef.current = m;
     setMode(m);
   };
@@ -80,7 +88,7 @@ export default function SimViewAmbulance() {
       className="relative h-full w-full overflow-hidden rounded-lg border border-border bg-[#cfe6f5]"
       onWheel={(e) => {
         zoomRef.current = Math.min(3, Math.max(0.4, zoomRef.current + e.deltaY * 0.001));
-        gZoom = zoomRef.current;
+        setGlobalZoom(zoomRef.current);
       }}
     >
       <Canvas dpr={[1, 1.5]} gl={{ antialias: false, powerPreference: "low-power" }} camera={{ fov: 55, near: 0.5, far: 4000, position: [0, 120, 200] }}>

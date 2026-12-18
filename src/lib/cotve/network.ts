@@ -217,22 +217,29 @@ export function buildGraph(raw: RawOsmNetwork, center: LatLng): BuiltGraph {
   return { graph, projection: proj };
 }
 
-/** Signal policy: real OSM signal tags always win. On demo grids, major
- * junctions get labeled "inferred" signals; on OSM networks only real
- * tagged signal nodes are signalized. */
+/** Signal policy: real OSM signal tags always win. Junctions that OSM does not
+ * tag (common outside a mapped city centre) still need a light to control, so
+ * four-arm crossroads get an "inferred" signal. The UI labels these as
+ * inferred, never as OSM-verified, and the count stays below a budget. */
 function markSignalized(graph: RoadGraph) {
   for (const n of graph.nodes) {
     if (n.signalSource === "osm") n.signalized = true;
   }
-  if (graph.source === "demo-grid") {
-    const budget = Math.floor(graph.nodes.length / 3);
-    let count = graph.nodes.filter((n) => n.signalized).length;
-    for (const n of graph.nodes) {
-      if (n.signalized || n.degree < 4 || count >= budget) continue;
-      n.signalized = true;
-      n.signalSource = "inferred";
-      count++;
-    }
+  // arms = distinct neighbouring junctions, so a shared way endpoint or a bend
+  // (2 arms) is never mistaken for a crossroads
+  const arms = (id: number) => {
+    const set = new Set<number>();
+    for (const eId of graph.out.get(id) ?? []) set.add(graph.edgesById.get(eId)!.to);
+    return set.size;
+  };
+  const budget = Math.floor(graph.nodes.length / 3);
+  let count = graph.nodes.filter((n) => n.signalized).length;
+  for (const n of graph.nodes) {
+    if (n.signalized || count >= budget) continue;
+    if (arms(n.id) < 4) continue;
+    n.signalized = true;
+    n.signalSource = "inferred";
+    count++;
   }
   for (const n of graph.nodes) {
     if (!n.signalized) continue;
@@ -396,6 +403,41 @@ export function insertAccessNode(graph: RoadGraph, snap: RoadSnap, label: string
   rebuildAdjacency(graph);
   graph.nodesById.get(e.from)!.degree++;
   graph.nodesById.get(e.to)!.degree++;
+  return nid;
+}
+
+/** Add a modelled hospital FORECOURT CONNECTOR: a short two-way service road
+ * from the facility's own building point to its road-access node.
+ *
+ * Without it the ambulance started at a plain junction up to hundreds of
+ * metres from the hospital it was dispatched from, and the hospital leg ended
+ * at that junction instead of the hospital — visible as "the ambulance never
+ * leaves/enters the hospital". The connector is a stated modelling assumption
+ * (a hospital driveway), never presented as an OpenStreetMap way.
+ * Returns the new building node id, which is the ambulance's start/end point. */
+export function addForecourtConnector(
+  graph: RoadGraph,
+  accessNodeId: number,
+  x: number,
+  y: number,
+  label: string,
+): number {
+  const access = graph.nodesById.get(accessNodeId)!;
+  if (Math.hypot(access.x - x, access.y - y) < 0.5) return accessNodeId; // already on the road
+  const proj = makeProjection(graph.center);
+  const ll = toLatLng(proj, x, y);
+  const nid = graph.nodes.length;
+  graph.nodes.push({
+    id: nid, x, y, lat: ll.lat, lng: ll.lng, degree: 2,
+    signalized: false, isAccess: true, accessLabel: label,
+  });
+  const head: LocalPt[] = [{ x, y }, { x: access.x, y: access.y }];
+  const w: RawWay = { id: -1, nodes: [], oneway: false, type: "service", maxspeed: null, lanes: 1 };
+  const out = makeEdge(-1, nid, accessNodeId, head, w, 0);
+  const back = makeEdge(-1, accessNodeId, nid, [...head].reverse(), w, 0);
+  if (out) graph.edges.push(out);
+  if (back) graph.edges.push(back);
+  rebuildAdjacency(graph);
   return nid;
 }
 

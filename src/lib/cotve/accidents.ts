@@ -11,7 +11,7 @@ import type { AccidentRecord, RoadGraph, SimulatedAccident } from "./types";
  *    per-crash coordinate records: MoRTH "Road Accidents in India" reports,
  *    OGD portal city/state aggregates, and TN RADMS (internal registry).
  *    No verified, publicly-fetchable point-coordinate accident dataset
- *    exists for Chennai; eDAR/irad.parivahan.gov.in is a registration
+ *    exists for Bengaluru; eDAR/irad.parivahan.gov.in is a registration
  *    portal, not a dataset download.
  *  - Therefore: a VALIDATED loader accepts a user-supplied verified CSV and
  *    preserves every record verbatim (row + raw line) — records are NEVER

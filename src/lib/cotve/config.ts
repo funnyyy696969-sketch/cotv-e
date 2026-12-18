@@ -9,14 +9,19 @@ import type { Criticality } from "./types";
  */
 
 export const settings = {
-  /** radius (m) around the patient used to build the road network */
-  networkRadiusM: 900,
-  /** max road-network nodes before falling back to the demo grid */
-  maxOsmNodes: 600,
+  /** radius (m) around the patient used to build the REAL OSM road network.
+   * Large enough that hospitals inside the same network are reachable by road
+   * (a 900 m network systematically excluded every real hospital and forced a
+   * synthetic fallback). */
+  networkRadiusM: 1000,
   /** max distance (m) a selected patient/hospital point may be from a road
    * before the app asks the user to choose another location */
-  maxSnapM: 120,
-  /** demo grid size (nodes per side) when OSM is unavailable */
+  maxSnapM: 150,
+  /** real OSM building footprints are fetched for this radius only (the 3D
+   * scene does not need a city-wide footprint set) */
+  buildingRadiusM: 800,
+  /** synthetic lattice used ONLY by the unit tests for graph-level fixtures;
+   * the production dispatch never builds or displays it. */
   demoGridSize: 9,
   demoGridSpacingM: 130,
   /** default speed by highway type (m/s) when maxspeed tag missing */
@@ -32,7 +37,8 @@ export const settings = {
     service: 5,
     demo: 12,
   } as Record<string, number>,
-  hospitalSearchRadiusM: 6000,
+  /** hospitals must be inside the same OSM road network to be routable */
+  hospitalSearchRadiusM: 1400,
   /** simulated patient pickup duration (s) */
   pickupDurationS: 8,
   /** route recalculated when A* on live traffic beats it by this ratio */
@@ -175,8 +181,10 @@ export function classifyCriticality(text: string): { criticality: Criticality; m
 }
 
 export const trafficSettings = {
-  /** number of simulated background vehicles */
-  vehicleCount: 44,
+  /** maximum number of simulated background vehicles (spread over the whole
+   * road network in BOTH directions, weighted toward main roads — a dense
+   * 1 km radius network reaches this cap so jams and queues are visible) */
+  vehicleCount: 2400,
   vehicleMaxSpeed: 11, // m/s
   /** congestion growth per vehicle on an edge (per direction) */
   densityPerVehicle: 0.14,

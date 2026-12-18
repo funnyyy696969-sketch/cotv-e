@@ -1,6 +1,4 @@
 import { useState } from "react";
-import { useAction, useMutation } from "convex/react";
-import { api } from "../../convex/_generated/api";
 import { Siren, MapPin, AlertTriangle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,7 +6,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { useSimStore } from "@/lib/cotve/store";
 import { getController } from "@/lib/cotve/simulation";
 import { runDispatchFlow } from "@/lib/cotve/dispatchFlow";
-import { emergencyCategories } from "@/lib/cotve/config";
+import { emergencyCategories, classifyCriticality } from "@/lib/cotve/config";
+import { priorityFor } from "@/lib/cotve/fleet";
+import { fetchBuildings, fetchRoads, searchHospitals } from "@/lib/cotve/osmClient";
+import { saveOsmManifest } from "@/lib/cotve/localRecords";
 import { toast } from "sonner";
 
 /** sentinel value: user wants to describe an emergency not in the list */
@@ -18,18 +19,26 @@ export default function DispatchPanel() {
   const [emergency, setEmergency] = useState("Cardiac emergency");
   const [customText, setCustomText] = useState("");
   const [escalateUncertain, setEscalateUncertain] = useState(false);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
   const finalEmergency = emergency === CUSTOM ? customText.trim() : emergency;
   const patient = useSimStore((s) => s.patient);
   const dispatching = useSimStore((s) => s.dispatching);
   const training = useSimStore((s) => s.training);
   const status = useSimStore((s) => s.status);
   const classification = useSimStore((s) => s.classification);
+  const plan = useSimStore((s) => s.plan);
+  const emergencies = useSimStore((s) => s.emergencies);
+  const activeEmergencyId = useSimStore((s) => s.activeEmergencyId);
   const setStore = useSimStore((s) => s.set);
 
-  const searchHospitals = useAction(api.osm.searchHospitals);
-  const fetchRoads = useAction(api.osm.fetchRoads);
-  const fetchBuildings = useAction(api.osm.fetchBuildings);
-  const saveOsmManifest = useMutation(api.simulations.saveOsmManifest);  const onDispatch = async () => {
+  // Dispatch priority preview — the SAME documented keyword policy that runs
+  // inside the dispatch flow, so the operator sees the class before assigning.
+  const baseClass = classifyCriticality(finalEmergency || "");
+  const previewCriticality =
+    escalateUncertain && baseClass.criticality === "uncertain" ? "critical" : baseClass.criticality;
+  const priority = priorityFor(previewCriticality);
+
+  const onDispatch = async () => {
     if (!patient) {
       toast.error("Select the patient location on the map first (click the map).");
       return;
@@ -42,10 +51,12 @@ export default function DispatchPanel() {
       );
       return;
     }
+    setDispatchError(null);
     setStore({
       dispatching: true,
       saved: false,
       training: null,
+      plan: null,
       emergencyText: finalEmergency,
       // drop the PREVIOUS run's results immediately so the hospital, route
       // and access points can never linger on the map/dashboard while a new
@@ -54,6 +65,7 @@ export default function DispatchPanel() {
       dispatchHospital: null,
       hospitals: [],
       routeLatLngs: [],
+      routeDebug: null,
       patientAccessLatLng: null,
       hospitalAccessLatLng: null,
       blockedPolys: [],
@@ -64,10 +76,11 @@ export default function DispatchPanel() {
         fetchHospitals: (a) => searchHospitals(a),
         fetchRoads: (a) => fetchRoads(a),
         fetchBuildings: (a) => fetchBuildings(a),
-        saveManifest: (a) => saveOsmManifest(a),
+        saveManifest: async (a) => saveOsmManifest(a),
         uncertainAsCritical: escalateUncertain,
       });
       if (!res.ok) {
+        setDispatchError(res.error ?? "Dispatch failed");
         toast.error(res.error ?? "Dispatch failed");
         setStore({ dispatching: false });
         return;
@@ -81,7 +94,8 @@ export default function DispatchPanel() {
         hospitals: res.candidates ?? [],
         selectedHospital: res.hospital ?? null,
         dispatchHospital: res.dispatchHospital ?? null,
-        networkSource: ctrl.graph.source,
+        fleet: ctrl.fleetView(),
+        plan: res.plan ?? null,
         networkInfo: ctrl.events.find((e) => e.kind === "network")?.message ?? null,
         training: res.training ?? null,
         depotLatLng: ctrl.depotXY()
@@ -91,8 +105,9 @@ export default function DispatchPanel() {
             }
           : null,
       });
-      toast.success(`Dispatched — ${res.classification?.criticality ?? "?"} · ${res.hospital?.name ?? "hospital"} selected`);
+      toast.success(`Dispatched ${res.ambulanceId ?? "unit"} from ${res.dispatchHospital?.name ?? "hospital"} → ${res.hospital?.name ?? "hospital"}`);
     } catch (err) {
+      setDispatchError(`Dispatch failed: ${err instanceof Error ? err.message : String(err)}`);
       toast.error(`Dispatch failed: ${err instanceof Error ? err.message : String(err)}`);
       setStore({ dispatching: false });
     }
@@ -159,9 +174,81 @@ export default function DispatchPanel() {
           </div>
         )}
       </div>
+      <div className="rounded-md border border-border px-3 py-2">
+        <div className="flex items-center gap-2 text-xs font-semibold">
+          Dispatch priority
+          <span
+            className={`ml-auto rounded px-1.5 py-0.5 font-mono text-[10px] ${
+              priority.level === 1
+                ? "bg-red-100 text-red-700"
+                : priority.level === 2
+                  ? "bg-amber-100 text-amber-800"
+                  : "bg-emerald-100 text-emerald-700"
+            }`}
+          >
+            {priority.code} · {priority.label}
+          </span>
+        </div>
+        <p className="mt-1 text-[11px] leading-snug text-muted-foreground">{priority.note}</p>
+      </div>
+
+      {plan && (
+        <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-[11px]">
+          <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">
+            <span>Dispatch plan</span>
+            <span className="font-mono normal-case tracking-normal">
+              {emergencies.find((e) => e.id === activeEmergencyId)?.label ?? "Emergency"}
+            </span>
+          </div>
+          <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1">
+            <dt className="text-muted-foreground">Emergency</dt>
+            <dd className="truncate font-medium">{plan.emergencyText}</dd>
+            <dt className="text-muted-foreground">Patient</dt>
+            <dd className="font-mono">{plan.patient.lat.toFixed(5)}, {plan.patient.lng.toFixed(5)}</dd>
+            <dt className="text-muted-foreground">Required</dt>
+            <dd>
+              {plan.requiredTreatment}{" "}
+              <span className={plan.capabilityVerified ? "text-emerald-700" : "text-amber-700"}>
+                ({plan.capabilityVerified ? "capability verified" : "capability unverified"})
+              </span>
+            </dd>
+            <dt className="text-muted-foreground">Ambulance</dt>
+            <dd className="font-mono">{plan.ambulanceId} · {plan.ambulanceType}</dd>
+            <dt className="text-muted-foreground">Home base</dt>
+            <dd className="truncate">{plan.homeHospitalName}</dd>
+            <dt className="text-muted-foreground">Destination</dt>
+            <dd className="truncate">{plan.destinationHospitalName}</dd>
+            <dt className="text-muted-foreground">Route</dt>
+            <dd className="truncate">{plan.routeLabel}</dd>
+            <dt className="text-muted-foreground">Status</dt>
+            <dd className="truncate">{status?.ambulanceStatus ?? "dispatched"}</dd>
+            <dt className="text-muted-foreground">ETA</dt>
+            <dd className="font-mono">
+              {status?.etaPatient != null
+                ? `patient ${status.etaPatient.toFixed(0)} s`
+                : status?.etaHospital != null
+                  ? `hospital ${status.etaHospital.toFixed(0)} s`
+                  : plan.etaToPatientS != null
+                    ? `patient ${plan.etaToPatientS.toFixed(0)} s`
+                    : "—"}
+            </dd>
+          </dl>
+          <p className="mt-1 text-[10px] text-muted-foreground">
+            {plan.eligibleHospitals} hospital(s) passed the treatment check · {plan.excludedHospitals} excluded · {plan.availableAmbulances} ambulance(s) available
+          </p>
+        </div>
+      )}
+
+      {dispatchError && (
+        <div className="flex items-start gap-2 rounded-md border border-red-500/50 bg-red-50 px-3 py-2 text-xs text-red-800">
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          {dispatchError}
+        </div>
+      )}
+
       <Button
         onClick={onDispatch}
-        disabled={dispatching || status?.phase === "to-patient" || status?.phase === "pickup" || status?.phase === "to-hospital"}
+        disabled={dispatching}
         className="w-full bg-red-600 text-white hover:bg-red-500 font-semibold tracking-wide"
         size="lg"
       >
