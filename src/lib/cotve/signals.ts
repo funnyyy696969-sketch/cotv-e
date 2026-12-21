@@ -22,6 +22,9 @@ export class SignalController {
   requests = 0;
   activations = 0;
   restorations = 0;
+  /** Proposed CoTV-E operational metric: green requests refused because the
+   * downstream link had no receiving space. */
+  phantomGreenPrevented = 0;
   private graph: RoadGraph;
 
   /** critical-only priority: when false, no intersection is ever preempted
@@ -115,7 +118,7 @@ export class SignalController {
    */
   update(
     dt: number,
-    approaching: { nodeId: number; distanceM: number; axis: 0 | 1; passed: boolean }[],
+    approaching: { nodeId: number; distanceM: number; axis: 0 | 1; passed: boolean; downstreamClear?: boolean }[],
   ) {
     const approachingIds = new Set(approaching.map((a) => a.nodeId));
     for (const s of this.states.values()) {
@@ -129,6 +132,13 @@ export class SignalController {
       switch (s.priority) {
         case "none": {
           if (app && !app.passed && app.distanceM <= signalSettings.priorityApproachM) {
+            if (app.downstreamClear === false) {
+              // Phantom Green Light prevention: do not grant green into a
+              // downstream link with no receiving space. Keep normal cycling.
+              this.phantomGreenPrevented++;
+              this.tickNormal(s, dt);
+              break;
+            }
             this.requests++;
             s.priorityAxis = app.axis;
             if (s.phase === "green" && s.greenAxis === app.axis) {
