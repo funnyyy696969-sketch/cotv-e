@@ -515,6 +515,7 @@ export class SimulationController {
     if (this.paused) return;
     if (!this.graph || this.units.length === 0) return;
     const dt = Math.min(0.06, dtReal) * this.speedMult;
+    this.updateTrafficBlocker();
     if (this.units.every((u) => !u.leg)) {
       this.t += dt;
       this.traffic.tick(dt);
@@ -582,7 +583,17 @@ export class SimulationController {
       this.checkRouteIntegrity(u, "route integrity check");
       this.maybeRecalculate(u);
     }
+    // refresh the ambulance position for the next ambient-traffic step
+    this.updateTrafficBlocker();
     this.syncLive();
+  }
+
+  /** Tell the traffic simulator where the ambulance is so ambient vehicles
+   * keep the same gap to it as to any other vehicle. */
+  private updateTrafficBlocker() {
+    const u = this.activeUnit;
+    this.traffic.blocker =
+      u && u.state.edgeId !== null ? { edgeId: u.state.edgeId, pos: u.state.edgePos } : null;
   }
 
   private applyPriorityPolicy() {
@@ -672,11 +683,20 @@ export class SimulationController {
     const nn = this.graph.nodesById.get(e.to)!;
     let v = Math.min(e.speedLimit * trafficSettings.ambulanceSpeedFactor, trafficSettings.ambulanceMaxSpeed);
     v *= Math.max(0.35, 1 - 0.5 * e.density);
-    if (this.traffic.ambulanceBlockedAhead(e.id, a.edgePos) && a.edgePos < e.length - 12) {
-      v = Math.min(v, 4);
+    // never drive into the vehicle ahead: brake with the same kinematic rule
+    // (v <= sqrt(2 a free)) and keep minGapM to the vehicle in front
+    const gapAhead = this.traffic.nearestVehicleAhead(e.id, a.edgePos);
+    if (gapAhead < Infinity) {
+      const free = Math.max(0, gapAhead - trafficSettings.minGapM);
+      v = Math.min(v, Math.sqrt(2 * trafficSettings.brakeDecelMps2 * free));
     }
     const stopLine = Math.max(0, e.length - 2.5);
     let nextPos = a.edgePos + v * dt;
+    // hard limit: never move closer than minGapM to the vehicle ahead, even
+    // when a large time step would otherwise step past the braking point
+    if (gapAhead < Infinity) {
+      nextPos = Math.max(a.edgePos, Math.min(nextPos, a.edgePos + gapAhead - trafficSettings.minGapM));
+    }
     if (nn.signalized) {
       const axis = this.signals.arrivalAxis(e.to, a.nodeId);
       if (!this.signals.canPass(e.to, axis) && nextPos >= stopLine) {
@@ -696,9 +716,24 @@ export class SimulationController {
         return;
       }
     }
+    // do not enter the next road while its start is occupied (queue spillback):
+    // hold at the end of the current edge without crossing the junction
+    const nextEdgeId = route.edgeIds[a.routeIdx + 1];
+    if (nextEdgeId !== undefined && nextPos >= e.length && this.traffic.entryOccupied(nextEdgeId)) {
+      const moved = Math.max(0, e.length - a.edgePos);
+      a.edgePos = e.length;
+      a.waiting = false;
+      a.speed = 0;
+      u.legMetrics.distance += moved;
+      u.routeDistanceTraveled += moved;
+      if (u.id === this.activeUnitId) this.routeDistanceTraveled = u.routeDistanceTraveled;
+      const pose = edgePoseAt(e, a.edgePos);
+      a.x = pose.x; a.y = pose.y; a.heading = pose.heading;
+      return;
+    }
     a.waiting = false;
     a.speed = v;
-    const moved = v * dt;
+    const moved = Math.max(0, nextPos - a.edgePos);
     a.edgePos += moved;
     u.legMetrics.distance += moved;
     u.routeDistanceTraveled += moved;
@@ -825,6 +860,8 @@ export class SimulationController {
       u.metrics.signalActivations = this.signals.activations;
       u.metrics.signalRestorations = this.signals.restorations;
       u.metrics.relevantIntersections = u.relevantIntersections.size;
+      u.metrics.phantomGreenPrevented = this.signals.phantomGreenPrevented;
+      u.metrics.ambientRedLightCrossings = this.traffic?.redLightCrossings ?? 0;
       u.status = "returning";
       this.log("hospital", `${u.id} delivered the patient to ${u.destinationHospitalName} (road door). Total journey ${u.metrics.totalTime.toFixed(1)} s, distance ${u.routeDistanceTraveled.toFixed(0)} m.`);
       if (u.id === this.activeUnitId) this.phase = "complete";
@@ -1216,6 +1253,7 @@ export function emptyMetrics(): TripMetrics {
     ppoEpisodes: 0, ppoRewardCurve: [], baseline: null,
     patientAccessDistance: 0, hospitalAccessDistance: 0,
     blockageEvents: 0, reroutes: 0, criticality: "uncertain",
+    phantomGreenPrevented: 0, ambientRedLightCrossings: 0,
   };
 }
 
