@@ -38,7 +38,7 @@ export function dijkstra(graph: RoadGraph, start: number, goal: number): PathRes
   const pq: [number, number][] = [];
   for (const eId of graph.out.get(start) ?? []) {
     const e = graph.edgesById.get(eId)!;
-    if (e.blocked) continue;
+    if (e.blocked || e.privateAccess) continue;
     distE.set(eId, edgeTravelTime(e));
     prevE.set(eId, -1);
     pq.push([distE.get(eId)!, eId]);
@@ -61,7 +61,7 @@ export function dijkstra(graph: RoadGraph, start: number, goal: number): PathRes
     }
     for (const nId of graph.out.get(e.to) ?? []) {
       const n = graph.edgesById.get(nId)!;
-      if (n.blocked || done.has(nId)) continue;
+      if (n.blocked || n.privateAccess || done.has(nId)) continue;
       if (!isTurnAllowed(graph, e, n)) continue;
       const nd = d + edgeTravelTime(n);
       if (nd < (distE.get(nId) ?? Infinity)) {
@@ -100,7 +100,7 @@ function astarCore(
   const pq: [number, number][] = []; // [f, edgeId]
   for (const eId of graph.out.get(start) ?? []) {
     const e = graph.edgesById.get(eId)!;
-    if (e.blocked) continue;
+    if (e.blocked || e.privateAccess) continue;
     const g = costOf(e);
     gE.set(eId, g);
     prevE.set(eId, -1);
@@ -125,7 +125,7 @@ function astarCore(
     const ge = gE.get(eId)!;
     for (const nId of graph.out.get(e.to) ?? []) {
       const n = graph.edgesById.get(nId)!;
-      if (n.blocked || done.has(nId)) continue;
+      if (n.blocked || n.privateAccess || done.has(nId)) continue;
       if (!isTurnAllowed(graph, e, n)) continue;
       const ng = ge + costOf(n);
       if (ng < (gE.get(nId) ?? Infinity)) {
@@ -212,7 +212,7 @@ const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
  */
 export function exitTimeFromSnap(graph: RoadGraph, snap: RoadSnap, dest: number): SnapTravel | null {
   const e = graph.edgesById.get(snap.edgeId);
-  if (!e || e.blocked) return null;
+  if (!e || e.blocked || e.privateAccess) return null;
   const frac = e.length > 0 ? clamp01(snap.arcPos / e.length) : 0;
   const tEdge = edgeTravelTime(e);
   let best: SnapTravel | null = null;
@@ -239,7 +239,7 @@ export function exitTimeFromSnap(graph: RoadGraph, snap: RoadSnap, dest: number)
  */
 export function approachTimeToSnap(graph: RoadGraph, src: number, snap: RoadSnap): SnapTravel | null {
   const e = graph.edgesById.get(snap.edgeId);
-  if (!e || e.blocked) return null;
+  if (!e || e.blocked || e.privateAccess) return null;
   const frac = e.length > 0 ? clamp01(snap.arcPos / e.length) : 0;
   const tEdge = edgeTravelTime(e);
   let best: SnapTravel | null = null;

@@ -82,6 +82,7 @@ export default function SimViewTraffic() {
     : 0;
   const currentEdge = ctrl.ambulance?.edgeId != null ? ctrl.graph.edgesById.get(ctrl.ambulance.edgeId) : null;
   const signalCount = ctrl.graph ? [...ctrl.signals.states.keys()].length : 0;
+  const report = ctrl.traffic ? ctrl.traffic.trafficReport() : null;
 
   return (
     <div
@@ -146,6 +147,13 @@ export default function SimViewTraffic() {
         <span className="flex items-center gap-1"><Car className="h-3.5 w-3.5 text-cyan-400" />{vehicles.length} vehicles</span>
         <span>approaching next signal: {approach}</span>
         <span>current road load: {currentEdge ? `${Math.round(currentEdge.density * 100)}%` : "—"}</span>
+        {report && (
+          <>
+            <span>stopped at red: {report.stoppedAtRed}</span>
+            <span>red-light crossings: {report.redLightCrossings}</span>
+            <span>on blocked/private roads: {report.onBlockedEdges + report.onPrivateEdges}</span>
+          </>
+        )}
       </div>
 
       <div className="pointer-events-none absolute right-3 top-3 rounded bg-black/55 px-2 py-1 text-[10px] text-slate-400">

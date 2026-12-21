@@ -148,7 +148,7 @@ export function validatePath(graph: RoadGraph, nodePath: number[]): boolean {
     const a = nodePath[i];
     const b = nodePath[i + 1];
     const cand = (graph.out.get(a) ?? []).map((eId) => graph.edgesById.get(eId)!).find((e) => e.to === b);
-    if (!cand || cand.blocked) return false;
+    if (!cand || cand.blocked || cand.privateAccess) return false;
     if (i > 0) {
       const prev = (graph.out.get(nodePath[i - 1]) ?? []).map((eId) => graph.edgesById.get(eId)!).find((e) => e.to === a);
       if (prev && !isTurnAllowed(graph, prev, cand)) return false;
