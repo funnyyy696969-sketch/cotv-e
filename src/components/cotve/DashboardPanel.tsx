@@ -353,7 +353,7 @@ export default function DashboardPanel() {
                     <TableHead className="text-right">Road ETA</TableHead>
                     <TableHead className="text-right">Spec.</TableHead>
                     <TableHead className="text-right">Emerg.</TableHead>
-                    <TableHead className="text-right">Score</TableHead>
+                    <TableHead className="text-right">Tier</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -368,7 +368,7 @@ export default function DashboardPanel() {
                       <TableCell className="text-right font-mono text-xs">
                         {h.hasEmergencyTag === true ? "yes" : h.hasEmergencyTag === "unknown" ? "unk" : "no"}
                       </TableCell>
-                      <TableCell className="text-right font-mono text-xs">{h.scores?.total.toFixed(2) ?? "—"}</TableCell>
+                      <TableCell className="text-right font-mono text-xs">{h.scores ? Math.round(h.scores.total) : "—"}</TableCell>
                     </TableRow>
                   ))}
                 </TableBody>
