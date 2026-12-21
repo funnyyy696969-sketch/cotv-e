@@ -206,7 +206,27 @@ export function parseOverpassHospitals(
   return out;
 }
 
-/** Score one candidate against the emergency type. All unknowns are neutral. */
+/** Capability tier used for ranking: 3 verified, 2 emergency department,
+ * 1 general, 0 unverified. No arbitrary weights are applied. */
+export function hospitalCapabilityTier(cand: HospitalCandidate): number {
+  const level = cand.treatment?.level;
+  if (level === "verified") return 3;
+  if (level === "emergency-department") return 2;
+  if (level === "general") return 1;
+  if (level === "unverified" || level === "none") return 0;
+  if (cand.hasEmergencyTag === true) return 2;
+  if (cand.hasEmergencyTag === "unknown") return 1;
+  return 0;
+}
+
+/**
+ * Score one candidate for display and stable ranking (Phase 1 approved rule).
+ *
+ * Ranking rule: hard capability filter first, then capability tier, then road
+ * travel time. Missing travel time is never replaced by a constant. The
+ * legacy numeric fields are retained for the dashboard, but `total` is the
+ * capability tier, not an unsupported weighted score.
+ */
 export function scoreHospital(
   cand: HospitalCandidate,
   emergency: EmergencyKindLabel,
@@ -220,25 +240,19 @@ export function scoreHospital(
     .join(" ")
     .toLowerCase();
 
-  // specialty match: verified only via explicit tags
-  let specialtyMatch = 0;
+  let specialtyMatch = 0.5;
   if (rules.keywords.length === 0) {
     specialtyMatch = 0.5; // general: neutral
   } else if (cand.specialties.length > 0 || cand.tags["healthcare:specialty"] || cand.tags["speciality"]) {
     const blob = [...cand.specialties, tagsBlob].join(" ").toLowerCase();
-    specialtyMatch = rules.keywords.some((k) => blob.includes(k)) ? 1 : 0;
-    if (specialtyMatch === 0) notes.push(`No verified ${rules.label.toLowerCase()} specialty in OSM tags`);
+    specialtyMatch = rules.keywords.some((k) => blob.includes(k)) ? 1 : 0.5; // 0.5 = neutral/unknown
+    if (specialtyMatch === 0.5) notes.push(`No verified ${rules.label.toLowerCase()} specialty in OSM tags`);
   } else {
     notes.push("Specialty information unavailable in OSM data (treated as neutral)");
   }
 
-  const emergencyBonus =
-    cand.hasEmergencyTag === true ? 1 : cand.hasEmergencyTag === "unknown" ? 0.4 : 0;
-
-  const travel = roadTravelTime ?? 1200; // unknown -> neutral-ish constant
-  const travelScore = Math.max(0, 1 - travel / 1800);
-  const total =
-    0.4 * travelScore + 0.3 * specialtyMatch + 0.2 * emergencyBonus + 0.1 * cand.dataCompleteness;
+  const emergencyBonus = cand.hasEmergencyTag === true ? 1 : cand.hasEmergencyTag === "unknown" ? 0.5 : 0;
+  const capabilityTier = hospitalCapabilityTier(cand);
 
   if (cand.hasEmergencyTag === "unknown") notes.push("Emergency capability unknown (not claimed)");
   if (roadTravelTime === null) notes.push("Road travel time unavailable for this candidate");
@@ -249,9 +263,25 @@ export function scoreHospital(
     specialtyMatch,
     emergencyBonus,
     completeness: cand.dataCompleteness,
-    total,
+    capabilityTier,
+    total: capabilityTier,
     notes,
   };
+}
+
+/** Compare eligible candidates: capability tier first, then road travel time.
+ * Missing travel time is placed after a finite time, never replaced. */
+export function compareHospitals(a: HospitalCandidate, b: HospitalCandidate): number {
+  const ta = a.scores?.capabilityTier ?? hospitalCapabilityTier(a);
+  const tb = b.scores?.capabilityTier ?? hospitalCapabilityTier(b);
+  if (ta !== tb) return tb - ta;
+  const ra = a.scores?.roadTravelTime ?? -1;
+  const rb = b.scores?.roadTravelTime ?? -1;
+  const aHas = ra >= 0;
+  const bHas = rb >= 0;
+  if (aHas && bHas && ra !== rb) return ra - rb;
+  if (aHas !== bHas) return aHas ? -1 : 1;
+  return a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
 }
 
 export function searchRadiusLabel(): string {
