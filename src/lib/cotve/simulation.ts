@@ -33,6 +33,11 @@ import { PpoAgent, quickTrain, type QuickTrainResult } from "./ppo";
 import { RoadGNN } from "./gnn";
 import { SignalController } from "./signals";
 import { TrafficSimulator } from "./traffic";
+import { astar } from "./baselines";
+import { remainingRouteTime, LINK_TIME_ETA_SOURCE } from "./travelTime";
+import { computeSlack } from "./deadline";
+import { downstreamGreenFeasible } from "./gridlock";
+import { resolveConflicts } from "./conflict";
 import type { FleetUnit, AmbulanceType } from "./fleet";
 
 export interface DispatchPayload {
@@ -48,6 +53,9 @@ export interface DispatchPayload {
   emergencyKind: string;
   /** required treatment label for the run record */
   requiredTreatment?: string;
+  /** optional scenario deadline budget B_i (s). CONFIGURABLE scenario input,
+   * not a clinical survival threshold. Zero/negative values are rejected. */
+  scenarioBudgetS?: number;
   /** treatment hospital (final destination, best match for the emergency) */
   hospital: HospitalCandidate;
   /** the unit's HOME hospital (the ambulance departs from here) */
@@ -95,6 +103,9 @@ export interface SimUnit {
   metrics: TripMetrics;
   legMetrics: LegMetrics;
   lastRecalcT: number;
+  /** CONFIGURABLE scenario budget and its report time; null when not provided. */
+  scenarioBudgetS: number | null;
+  reportTimeS: number | null;
   relevantIntersections: Set<number>;
   routeDistanceTraveled: number;
   speedMult: number;
@@ -113,6 +124,13 @@ export interface ControllerStatus {
   routeInfo: string;
   etaPatient: number | null;
   etaHospital: number | null;
+  /** estimated remaining mission time (patient + pickup + hospital leg) */
+  etaMissionS: number | null;
+  /** scenario deadline slack, null when no scenario budget was supplied */
+  deadlineBudgetS: number | null;
+  deadlineSlackS: number | null;
+  deadlineStatus: string | null;
+  etaSource: string;
   /** meters remaining on the CURRENT leg (patient or hospital) */
   remainM: number | null;
   distanceTraveled: number;
@@ -175,6 +193,7 @@ export class SimulationController {
   routeDistanceTraveled = 0;
   private trainResult: QuickTrainResult | null = null;
   private arrivalHandlers: ((phase: SimPhase) => void)[] = [];
+  private lastConflictKey = "";
 
   live: LiveFrame = {
     t: 0,
@@ -196,10 +215,10 @@ export class SimulationController {
     if (this.events.length > 300) this.events.shift();
   }
 
-  setup(graph: RoadGraph, projection: Projection) {
+  setup(graph: RoadGraph, projection: Projection, opts?: { trafficSeed?: number }) {
     this.graph = graph;
     this.projection = projection;
-    this.traffic = new TrafficSimulator(graph);
+    this.traffic = new TrafficSimulator(graph, opts?.trafficSeed ?? 7);
     this.signals = new SignalController(graph);
     // ambient vehicles obey the same signal states as the ambulance
     this.traffic.canPass = (nodeId, fromNodeId) =>
@@ -270,6 +289,8 @@ export class SimulationController {
         metrics: emptyMetrics(),
         legMetrics: emptyLeg(),
         lastRecalcT: 0,
+        scenarioBudgetS: null,
+        reportTimeS: null,
         relevantIntersections: new Set(),
         routeDistanceTraveled: 0,
         speedMult: 1,
@@ -348,6 +369,10 @@ export class SimulationController {
         return { ok: false, error: `${unit.id} is based at ${unit.homeHospitalName}, not ${payload.dispatchHospital.name} — dispatch refused (Rule 2: no ambulance starts from an arbitrary hospital).` };
       }
 
+      if (payload.scenarioBudgetS !== undefined && (!Number.isFinite(payload.scenarioBudgetS) || payload.scenarioBudgetS <= 0)) {
+        return { ok: false, error: "Scenario deadline budget B_i must be a positive number (CONFIGURABLE scenario input, not a clinical threshold)." };
+      }
+
       this.patient = payload.patient;
       this.emergencyText = payload.emergencyText;
       this.emergencyKind = payload.emergencyKind;
@@ -361,6 +386,8 @@ export class SimulationController {
       unit.destinationHospitalName = payload.hospital.name;
       unit.destinationNode = payload.hospitalAccessNode;
       unit.available = false;
+      unit.scenarioBudgetS = payload.scenarioBudgetS ?? null;
+      unit.reportTimeS = payload.scenarioBudgetS !== undefined ? this.t : null;
       unit.metrics = emptyMetrics();
       unit.metrics.criticality = payload.classification.criticality;
       unit.metrics.patientAccessDistance = payload.patientAccess.distanceM;
@@ -381,10 +408,14 @@ export class SimulationController {
       this.signals.requests = 0;
       this.signals.activations = 0;
       this.signals.restorations = 0;
+      this.signals.phantomGreenPrevented = 0;
       this.phase = "dispatching";
 
       this.log("dispatch", `Emergency "${payload.emergencyText}" — classified ${payload.classification.criticality.toUpperCase()} (${payload.classification.matchedRule ?? "no rule match"}). Required treatment: ${payload.requiredTreatment ?? payload.emergencyKind}.`);
       this.log("dispatch", `Assigned ${unit.id} (${unit.type}) from its home hospital ${unit.homeHospitalName}. Destination: ${payload.hospital.name}.`);
+      if (payload.scenarioBudgetS !== undefined) {
+        this.log("deadline", `Scenario deadline budget B_i = ${payload.scenarioBudgetS.toFixed(1)} s (CONFIGURABLE scenario input, not a clinical survival threshold).`);
+      }
 
       const priorityOn = payload.classification.criticality === "critical";
       this.log("signals", priorityOn
@@ -468,6 +499,8 @@ export class SimulationController {
         routeIdx: 0,
       };
       u.metrics = emptyMetrics();
+      u.scenarioBudgetS = null;
+      u.reportTimeS = null;
     }
     this.activeUnitId = null;
     this.metrics = emptyMetrics();
@@ -498,10 +531,45 @@ export class SimulationController {
     // Route-specific priority: only a live CRITICAL run to the patient or
     // to the hospital may request preemption. A returning unit (or a
     // non-critical run) never preempts a signal.
-    const priorityApproaches = this.units
+    // Requests are grouped per intersection and resolved before signals see
+    // them: conflicting axes use least slack first and unsafe downstream
+    // requests are deferred.
+    const rawApproaches = this.units
       .filter((u) => u.leg !== null && u.leg !== "return" && u.metrics.criticality === "critical")
-      .flatMap((u) => this.approachesFor(u));
+      .flatMap((u) => {
+        const missionEtaS = this.missionEtaFor(u);
+        const slackS = this.slackFor(u, missionEtaS);
+        return this.approachesFor(u).map((a) => ({
+          ...a,
+          id: `${u.id}:${a.nodeId}:${a.axis}`,
+          missionEtaS: missionEtaS ?? 0,
+          slackS,
+          reportTimeS: u.reportTimeS ?? 0,
+        }));
+      });
+    const resolved = resolveConflicts(rawApproaches.map((a) => ({
+      id: a.id, nodeId: a.nodeId, axis: a.axis, distanceM: a.distanceM,
+      slackS: a.slackS, missionEtaS: a.missionEtaS, reportTimeS: a.reportTimeS,
+      downstreamClear: a.downstreamClear,
+    })));
+    const grantedIds = new Set(resolved.granted.map((g) => g.id));
+    // Keep the Phantom Green Light metric in sync when the conflict resolver
+    // defers a request for missing downstream space before SignalController.
+    const phantomDeferred = resolved.deferred.filter((d) => d.reason.includes("downstream")).length;
+    this.signals.phantomGreenPrevented += phantomDeferred;
+    const priorityApproaches = rawApproaches
+      .filter((a) => grantedIds.has(a.id))
+      .map(({ nodeId, distanceM, axis, passed, downstreamClear }) => ({ nodeId, distanceM, axis, passed, downstreamClear }));
+    const conflictKey = resolved.deferred.map((d) => `${d.request.id}:${d.reason}`).sort().join("|");
+    if (conflictKey && conflictKey !== this.lastConflictKey) {
+      this.log("signal", `Conflict resolver deferred ${resolved.deferred.length} signal request(s): ${resolved.deferred.map((d) => d.reason).join("; ")}`);
+    }
+    this.lastConflictKey = conflictKey;
+    const phantomBefore = this.signals.phantomGreenPrevented;
     this.updateSignals(dt, priorityApproaches);
+    if (this.signals.phantomGreenPrevented > phantomBefore) {
+      this.log("gridlock", `Phantom Green Light prevented: downstream receiving space is below one PCU (${this.signals.phantomGreenPrevented - phantomBefore} request(s) deferred).`);
+    }
 
     for (const u of this.units) {
       if (!u.leg) continue;
@@ -524,10 +592,10 @@ export class SimulationController {
     this.signals.setPriorityEnabled(anyCritical);
   }
 
-  private approachesFor(u: SimUnit): { nodeId: number; distanceM: number; axis: 0 | 1; passed: boolean }[] {
+  private approachesFor(u: SimUnit): { nodeId: number; distanceM: number; axis: 0 | 1; passed: boolean; downstreamClear: boolean }[] {
     const route = u.state.route;
     if (!route) return [];
-    const out: { nodeId: number; distanceM: number; axis: 0 | 1; passed: boolean }[] = [];
+    const out: { nodeId: number; distanceM: number; axis: 0 | 1; passed: boolean; downstreamClear: boolean }[] = [];
     let d = route.length !== 0 ? this.edgeLen(u) - u.state.edgePos : 0;
     let prevNode = u.state.nodeId;
     for (let i = u.state.routeIdx; i < route.edgeIds.length; i++) {
@@ -535,7 +603,12 @@ export class SimulationController {
       if (i > u.state.routeIdx) d += e.length;
       const n = this.graph.nodesById.get(e.to)!;
       if (n.signalized) {
-        out.push({ nodeId: n.id, distanceM: d, axis: this.signals.arrivalAxis(n.id, prevNode), passed: false });
+        const downstreamEdgeId = i + 1 < route.edgeIds.length ? route.edgeIds[i + 1] : null;
+        const downstream = downstreamGreenFeasible(this.graph, this.traffic.vehicles, downstreamEdgeId);
+        out.push({
+          nodeId: n.id, distanceM: d, axis: this.signals.arrivalAxis(n.id, prevNode),
+          passed: false, downstreamClear: downstream.clear,
+        });
       }
       prevNode = e.to;
       if (out.length >= 3) break;
@@ -545,7 +618,7 @@ export class SimulationController {
 
   private updateSignals(
     dt: number,
-    approaches: { nodeId: number; distanceM: number; axis: 0 | 1; passed: boolean }[],
+    approaches: { nodeId: number; distanceM: number; axis: 0 | 1; passed: boolean; downstreamClear?: boolean }[],
   ) {
     // Any junction still held/transitioning that no longer appears on an
     // approaching route must be restored to its normal cycle (a signal cannot
@@ -560,6 +633,33 @@ export class SimulationController {
 
   private edgeLen(u: SimUnit): number {
     return u.state.edgeId !== null ? this.graph.edgesById.get(u.state.edgeId)!.length : 0;
+  }
+
+  /** Estimated remaining mission time for one unit (same link-time model as status). */
+  private missionEtaFor(u: SimUnit): number | null {
+    const route = u.state.route;
+    if (!route || !u.leg || u.leg === "return") return null;
+    const legTime = remainingRouteTime(this.graph, route, u.state.edgeId, u.state.edgePos, u.state.routeIdx);
+    if (u.leg === "to-hospital") return legTime;
+    const pickupS = u.metrics.criticality === "critical"
+      ? criticalityConfig.pickupDurationCriticalS
+      : criticalityConfig.pickupDurationNonCriticalS;
+    if (u.patientNode === null || u.destinationNode === null) return null;
+    const hospitalLeg = astar(this.graph, u.patientNode, u.destinationNode);
+    if (!hospitalLeg) return null;
+    return u.status === "on-scene"
+      ? u.pickupTimer + hospitalLeg.cost
+      : legTime + pickupS + hospitalLeg.cost;
+  }
+
+  private slackFor(u: SimUnit, missionEtaS: number | null): number | null {
+    if (missionEtaS === null || u.scenarioBudgetS === null || u.reportTimeS === null) return null;
+    return computeSlack({
+      reportTimeS: u.reportTimeS,
+      scenarioBudgetS: u.scenarioBudgetS,
+      nowS: this.t,
+      missionEtaS,
+    }).slackS;
   }
 
   /** Move along the REAL edge geometry (arc-length interpolation). */
@@ -873,15 +973,58 @@ export class SimulationController {
     const route = a?.route ?? null;
     let etaPatient: number | null = null;
     let etaHospital: number | null = null;
+    let etaMissionS: number | null = null;
+    let deadlineBudgetS: number | null = null;
+    let deadlineSlackS: number | null = null;
+    let deadlineStatus: string | null = null;
     let remainM: number | null = null;
-    if (u && a && a.edgeId !== null && route) {
-      const e = this.graph.edgesById.get(a.edgeId)!;
-      let remaining = Math.max(0, e.length - a.edgePos);
-      for (let i = a.routeIdx + 1; i < route.edgeIds.length; i++) remaining += this.graph.edgesById.get(route.edgeIds[i])!.length;
-      const v = Math.max(a.speed, 6);
+    if (u && a && route) {
+      let remaining = 0;
+      if (a.edgeId !== null) {
+        const e = this.graph.edgesById.get(a.edgeId);
+        if (e) {
+          remaining = Math.max(0, e.length - a.edgePos);
+          for (let i = a.routeIdx + 1; i < route.edgeIds.length; i++) {
+            remaining += this.graph.edgesById.get(route.edgeIds[i])!.length;
+          }
+        }
+      } else {
+        for (let i = a.routeIdx; i < route.edgeIds.length; i++) {
+          remaining += this.graph.edgesById.get(route.edgeIds[i])!.length;
+        }
+      }
       remainM = remaining;
-      if (u.leg === "to-patient") etaPatient = remaining / v;
-      else if (u.leg === "to-hospital" || u.leg === "return") etaHospital = remaining / v;
+      const legTime = remainingRouteTime(this.graph, route, a.edgeId, a.edgePos, a.routeIdx);
+      if (u.leg === "to-patient") etaPatient = legTime;
+      else if (u.leg === "to-hospital" || u.leg === "return") etaHospital = legTime;
+
+      // Mission ETA: remaining response + simulated pickup + remaining
+      // patient-to-hospital link time. It uses the same approved link model.
+      const pickupS = u.metrics.criticality === "critical"
+        ? criticalityConfig.pickupDurationCriticalS
+        : criticalityConfig.pickupDurationNonCriticalS;
+      if (u.leg === "to-patient") {
+        const hospitalLeg = astar(this.graph, u.patientNode!, u.destinationNode!);
+        if (hospitalLeg) {
+          etaMissionS = u.status === "on-scene"
+            ? u.pickupTimer + hospitalLeg.cost
+            : legTime + pickupS + hospitalLeg.cost;
+        }
+      } else if (u.leg === "to-hospital") {
+        etaMissionS = legTime;
+      }
+
+      deadlineBudgetS = u.scenarioBudgetS;
+      if (u.scenarioBudgetS !== null && u.reportTimeS !== null && etaMissionS !== null) {
+        const slack = computeSlack({
+          reportTimeS: u.reportTimeS,
+          scenarioBudgetS: u.scenarioBudgetS,
+          nowS: this.t,
+          missionEtaS: etaMissionS,
+        });
+        deadlineSlackS = slack.slackS;
+        deadlineStatus = slack.status;
+      }
     }
     let signalStatus = "—";
     let priorityStatus = "—";
@@ -918,6 +1061,11 @@ export class SimulationController {
       routeInfo: route ? `${route.edgeIds.length} segments · ${totalLen.toFixed(0)} m · ${modeLabel(route.mode)}` : "—",
       etaPatient,
       etaHospital,
+      etaMissionS,
+      deadlineBudgetS,
+      deadlineSlackS,
+      deadlineStatus,
+      etaSource: `${LINK_TIME_ETA_SOURCE.evidence} link-time model (${LINK_TIME_ETA_SOURCE.equation})`,
       remainM,
       distanceTraveled: u?.routeDistanceTraveled ?? 0,
       signalStatus,
