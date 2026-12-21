@@ -13,6 +13,8 @@
  * grid or fabricated hospital is ever substituted.
  */
 
+import { parseMaxspeed } from "./units";
+
 const OVERPASS_MIRRORS = [
   "https://overpass-api.de/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
@@ -28,7 +30,20 @@ const OVERPASS_MIRRORS = [
 const OSM_API_MAP = "https://api.openstreetmap.org/api/0.6/map";
 
 const ROAD_TYPES =
-  "motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street";
+  "motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link|residential|unclassified|living_street|service";
+
+/** Parking aisles and drive-throughs are not emergency access roads. */
+function isUsableServiceRoad(tags: Record<string, string>): boolean {
+  return tags.service !== "parking_aisle" && tags.service !== "drive-through";
+}
+
+/** access=private/no (or motor_vehicle=private/no) ways stay on the map but
+ * are never used as a through-route for the ambulance. */
+function isPrivateAccess(tags: Record<string, string>): boolean {
+  const access = (tags.access ?? "").toLowerCase();
+  const motor = (tags.motor_vehicle ?? "").toLowerCase();
+  return access === "private" || access === "no" || motor === "private" || motor === "no";
+}
 
 const LICENSE = "ODbL 1.0 — © OpenStreetMap contributors";
 // Per-attempt ceiling: a mirror that queues/hangs must not stall the whole
@@ -94,15 +109,6 @@ async function overpass(query: string): Promise<{ elements: OverpassElement[] }>
   throw lastErr ?? new Error("All Overpass endpoints failed");
 }
 
-function parseMaxspeed(v: string | undefined): number | null {
-  if (!v) return null;
-  const m = v.match(/(\d+(?:\.\d+)?)/);
-  if (!m) return null;
-  let n = parseFloat(m[1]);
-  if (/mph/i.test(v)) n *= 0.44704;
-  return n; // m/s
-}
-
 export interface GeocodeResult {
   id: string;
   name: string;
@@ -129,7 +135,11 @@ export interface OsmBboxRoads {
     oneway: boolean;
     type: string;
     maxspeed: number | null;
+    maxspeedRaw?: string | null;
+    maxspeedUnit?: "km/h" | "mph" | null;
+    speedSource?: "osm" | "configurable-default" | "access-scenario";
     lanes: number | null;
+    privateAccess?: boolean;
   }[];
   signals: { lat: number; lng: number }[];
   restrictions: { viaLat: number; viaLng: number; fromWay: number; toWay: number; restriction: string }[];
@@ -235,14 +245,20 @@ async function loadOsmBbox(args: { lat: number; lng: number; radiusM: number }) 
         }
         const highway = tags.highway;
         if (!highway || !ROAD_TYPE_SET.has(highway)) continue;
+        if (highway === "service" && !isUsableServiceRoad(tags)) continue;
         const lanes = tags.lanes ? Number.parseInt(tags.lanes, 10) : null;
+        const parsedSpeed = parseMaxspeed(tags.maxspeed);
         ways.push({
           id,
           nodes: geometry.map((p) => ({ id: p.id, lat: p.lat, lng: p.lng })),
           oneway: tags.oneway === "yes" || tags.oneway === "1" || tags.oneway === "true",
           type: highway,
-          maxspeed: parseMaxspeed(tags.maxspeed),
+          maxspeed: parsedSpeed.valueMps,
+          maxspeedRaw: parsedSpeed.raw,
+          maxspeedUnit: parsedSpeed.unit,
+          speedSource: parsedSpeed.valueMps !== null ? ("osm" as const) : ("configurable-default" as const),
           lanes: Number.isFinite(lanes as number) ? (lanes as number) : null,
+          privateAccess: isPrivateAccess(tags),
         });
       }
 
@@ -514,16 +530,25 @@ export async function fetchRoads(args: { lat: number; lng: number; radiusM: numb
 
     const ways = data.elements
       .filter((el) => el.type === "way" && el.geometry && el.geometry.length >= 2)
+      .filter((el) => {
+        const tags = el.tags ?? {};
+        return tags.highway !== "service" || isUsableServiceRoad(tags);
+      })
       .map((el) => {
         const tags = el.tags ?? {};
         const lanes = tags.lanes ? Number.parseInt(tags.lanes, 10) : null;
+        const parsedSpeed = parseMaxspeed(tags.maxspeed);
         return {
           id: el.id,
           nodes: el.geometry!.map((pt, i) => ({ id: i, lat: pt.lat, lng: pt.lon })),
           oneway: tags.oneway === "yes" || tags.oneway === "1",
           type: tags.highway ?? "residential",
-          maxspeed: parseMaxspeed(tags.maxspeed),
+          maxspeed: parsedSpeed.valueMps,
+          maxspeedRaw: parsedSpeed.raw,
+          maxspeedUnit: parsedSpeed.unit,
+          speedSource: parsedSpeed.valueMps !== null ? ("osm" as const) : ("configurable-default" as const),
           lanes: Number.isFinite(lanes as number) ? lanes : null,
+          privateAccess: isPrivateAccess(tags),
         };
       });
 
