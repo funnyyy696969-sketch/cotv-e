@@ -14,6 +14,7 @@ import { runDispatchFlow } from "../src/lib/cotve/dispatchFlow";
 import { getController } from "../src/lib/cotve/simulation";
 import { routePolyline, validateNetwork } from "../src/lib/cotve/network";
 import { astar } from "../src/lib/cotve/baselines";
+import { parseMaxspeed } from "../src/lib/cotve/units";
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = "") {
@@ -45,27 +46,18 @@ async function overpass(q: string) {
       return (await res.json()) as { elements: { type: string; id: number; lat?: number; lon?: number; center?: { lat: number; lon: number }; geometry?: { lat: number; lon: number }[]; tags?: Record<string, string>; members?: { type: string; role: string; ref: number }[] }[] };
     } catch (e) {
       lastErr = e as Error;
-      console.log(`  (Overpass failed: ${(e as Error).message} — backing off 5s…)`);
+      console.log(`  (Overpass failed: ${(e as Error).message} — backing off 5s… )`);
       await new Promise((r) => setTimeout(r, 5000));
     }
   }
   throw lastErr;
 }
 
-function parseMaxspeed(v?: string) {
-  if (!v) return null;
-  const m = v.match(/(\d+(?:\.\d+)?)/);
-  if (!m) return null;
-  let n = Number.parseFloat(m[1]);
-  if (/mph/i.test(v)) n *= 0.44704;
-  return n;
-}
-
 async function osmDeps(lat: number, lng: number, radiusM: number) {
   return {
     fetchRoads: async () => {
       try {
-        const data = await overpass(`[out:json][timeout:30];way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street)$"](around:${radiusM},${lat},${lng});out geom tags;`);
+        const data = await overpass(`[out:json][timeout:30];way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link|residential|unclassified|living_street|service)$"](around:${radiusM},${lat},${lng});out geom tags;`);
         const sigData = await overpass(`[out:json][timeout:25];node["highway"="traffic_signals"](around:${radiusM},${lat},${lng});out body;`);
         const signals = sigData.elements.filter((e) => e.lat !== undefined).map((e) => ({ lat: e.lat!, lng: e.lon! }));
         const ways = data.elements
@@ -73,13 +65,18 @@ async function osmDeps(lat: number, lng: number, radiusM: number) {
           .map((el) => {
             const tags = el.tags ?? {};
             const lanes = tags.lanes ? Number.parseInt(tags.lanes, 10) : null;
+            const parsedSpeed = parseMaxspeed(tags.maxspeed);
             return {
               id: el.id,
               nodes: el.geometry!.map((pt, i) => ({ id: i, lat: pt.lat, lng: pt.lon })),
               oneway: tags.oneway === "yes" || tags.oneway === "1",
               type: tags.highway ?? "residential",
-              maxspeed: parseMaxspeed(tags.maxspeed),
+              maxspeed: parsedSpeed.valueMps,
+              maxspeedRaw: parsedSpeed.raw,
+              maxspeedUnit: parsedSpeed.unit,
+              speedSource: parsedSpeed.valueMps !== null ? ("osm" as const) : ("configurable-default" as const),
               lanes: Number.isFinite(lanes as number) ? lanes : null,
+              privateAccess: tags.access === "private" || tags.access === "no" || tags.motor_vehicle === "private" || tags.motor_vehicle === "no",
             };
           });
         if (ways.length === 0) return { ok: false as const, error: "no ways" };
