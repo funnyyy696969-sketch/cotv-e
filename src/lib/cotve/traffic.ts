@@ -47,6 +47,9 @@ export class TrafficSimulator {
   canPass: ((nodeId: number, fromNodeId: number) => boolean) | null = null;
   /** guard counter: edges changed into a junction while the approach was red */
   redLightCrossings = 0;
+  /** ambulance position on the road: ambient vehicles keep the same gap to it
+   * as to any other vehicle, so no vehicle drives into the ambulance */
+  blocker: { edgeId: number; pos: number } | null = null;
   private rng: () => number;
   private graph: RoadGraph;
 
@@ -192,6 +195,9 @@ export class TrafficSimulator {
       if (o.pos < v.pos || (o.pos === v.pos && o.id < v.id)) continue;
       gap = Math.min(gap, o.pos - v.pos);
     }
+    if (this.blocker && this.blocker.edgeId === v.edgeId && this.blocker.pos >= v.pos) {
+      gap = Math.min(gap, this.blocker.pos - v.pos);
+    }
     if (gap < Infinity) {
       const free = gap - trafficSettings.minGapM;
       if (free <= 0) return 0;
@@ -282,7 +288,17 @@ export class TrafficSimulator {
       // accelerate / decelerate toward target
       if (v.speed < target) v.speed = Math.min(target, v.speed + trafficSettings.accelerateMps2 * dt);
       else v.speed = Math.max(target, v.speed - trafficSettings.brakeDecelMps2 * dt);
+      const prevPos = v.pos;
       v.pos += v.speed * dt;
+      // hard limit: a vehicle behind the ambulance never moves closer than
+      // minGapM to it, even when a large time step overshoots the braking point
+      if (this.blocker && this.blocker.edgeId === e.id && this.blocker.pos > prevPos) {
+        const maxPos = this.blocker.pos - trafficSettings.minGapM;
+        if (v.pos > maxPos) {
+          v.pos = Math.max(prevPos, maxPos);
+          v.speed = 0;
+        }
+      }
       if (red && !pastStopLine && v.pos >= stopLine) {
         // hold at the stop line (never cross on red/yellow)
         if (v.pos >= e.length) this.redLightCrossings++;
@@ -306,6 +322,9 @@ export class TrafficSimulator {
       for (const o of onEdge.get(next.id) ?? []) {
         if (o !== v && o.pos < trafficSettings.minGapM) { entryBlocked = true; break; }
       }
+      if (this.blocker && this.blocker.edgeId === next.id && this.blocker.pos < trafficSettings.minGapM) {
+        entryBlocked = true;
+      }
       if (entryBlocked) {
         v.pos = e.length;
         v.speed = 0;
@@ -324,6 +343,28 @@ export class TrafficSimulator {
   ambulanceBlockedAhead(edgeId: number, ambulancePos: number): boolean {
     for (const v of this.vehicles) {
       if (v.edgeId === edgeId && v.pos > ambulancePos && v.pos - ambulancePos < 10) return true;
+    }
+    return false;
+  }
+
+  /** Distance (m) from `pos` to the nearest vehicle centre ahead on the edge,
+   * or Infinity when no vehicle is ahead. Used by the ambulance to brake
+   * kinematically instead of driving into the vehicle in front. */
+  nearestVehicleAhead(edgeId: number, pos: number): number {
+    let best = Infinity;
+    for (const v of this.vehicles) {
+      if (v.edgeId !== edgeId || v.pos <= pos) continue;
+      const gap = v.pos - pos;
+      if (gap < best) best = gap;
+    }
+    return best;
+  }
+
+  /** True when a vehicle sits within minGapM of the start of the edge (queue
+   * spillback at the junction). */
+  entryOccupied(edgeId: number): boolean {
+    for (const v of this.vehicles) {
+      if (v.edgeId === edgeId && v.pos < trafficSettings.minGapM) return true;
     }
     return false;
   }

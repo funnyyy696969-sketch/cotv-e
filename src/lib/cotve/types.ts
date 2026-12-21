@@ -321,6 +321,10 @@ export interface TripMetrics {
   blockageEvents: number;
   reroutes: number;
   criticality: Criticality;
+  /** emergency priority greens refused because the downstream link had < 1 PCU free */
+  phantomGreenPrevented: number;
+  /** ambient red-light crossings counted while this run was live (0 when rules hold) */
+  ambientRedLightCrossings: number;
 }
 
 export type UnitStatus =
