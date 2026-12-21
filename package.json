@@ -9,6 +9,7 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "test": "vitest run",
+    "experiment:multiseed": "esbuild scripts/multiseed-experiment.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/cotve-multiseed.mjs && node node_modules/.cache/cotve-multiseed.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -28,7 +29,7 @@
     "@radix-ui/react-hover-card": "^1.1.15",
     "@radix-ui/react-label": "^2.1.8",
     "@radix-ui/react-menubar": "^1.1.16",
-    "@radix-ui/react-navigation-menu": "^1.2.14",
+    "@radix-ui/react-navigation-menu": "^1.1.16",
     "@radix-ui/react-popover": "^1.1.15",
     "@radix-ui/react-progress": "^1.1.8",
     "@radix-ui/react-radio-group": "^1.3.8",
