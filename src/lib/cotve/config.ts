@@ -24,7 +24,9 @@ export const settings = {
    * the production dispatch never builds or displays it. */
   demoGridSize: 9,
   demoGridSpacingM: 130,
-  /** default speed by highway type (m/s) when maxspeed tag missing */
+  /** CONFIGURABLE scenario defaults by highway type (m/s) when the OSM
+   * maxspeed tag is missing. These are approved Phase 1 scenario inputs, not
+   * measured Bengaluru speed limits. The raw OSM tag is preserved on edges. */
   defaultSpeeds: {
     motorway: 27,
     trunk: 22,
@@ -39,7 +41,7 @@ export const settings = {
   } as Record<string, number>,
   /** hospitals must be inside the same OSM road network to be routable */
   hospitalSearchRadiusM: 1400,
-  /** simulated patient pickup duration (s) */
+  /** simulated patient pickup duration (s), EXPERIMENTAL simulation setting */
   pickupDurationS: 8,
   /** route recalculated when A* on live traffic beats it by this ratio */
   recalcImprovementRatio: 1.2,
@@ -183,12 +185,14 @@ export function classifyCriticality(text: string): { criticality: Criticality; m
 export const trafficSettings = {
   /** maximum number of simulated background vehicles (spread over the whole
    * road network in BOTH directions, weighted toward main roads — a dense
-   * 1 km radius network reaches this cap so jams and queues are visible) */
-  vehicleCount: 2400,
-  vehicleMaxSpeed: 11, // m/s
-  /** congestion growth per vehicle on an edge (per direction) */
+   * 1 km radius network carries a large fleet so jams and queues are visible) */
+  vehicleCount: 4000,
+  vehicleMaxSpeed: 11, // m/s, EXPERIMENTAL simulation setting
+  /** congestion growth per vehicle on an edge (per direction), EXPERIMENTAL */
   densityPerVehicle: 0.14,
-  minSpeedFactor: 0.18, // speed floor at full congestion
+  /** slope in v = limit * max(minSpeedFactor, 1 - slope * density), EXPERIMENTAL */
+  speedDensitySlope: 0.85,
+  minSpeedFactor: 0.18, // speed floor at full congestion, EXPERIMENTAL
   /** how fast ambient congestion drifts (0..1 per sim minute) */
   ambientDriftPerMin: 0.05,
   /** ambulance speed multiplier over the speed limit */
@@ -196,6 +200,23 @@ export const trafficSettings = {
   ambulanceMaxSpeed: 16,
   /** spacing for simple car-following (m) */
   minGapM: 7,
+  /** acceleration toward the target speed (m/s^2), EXPERIMENTAL */
+  accelerateMps2: 4,
+  /** braking deceleration toward the target speed (m/s^2), EXPERIMENTAL */
+  brakeDecelMps2: 8,
+  /** ambient vehicles hold this far before the junction node on red (m), EXPERIMENTAL */
+  signalHoldBackM: 1.2,
+} as const;
+
+/** Phase 1 scenario values approved for implementation. They are explicitly
+ * labelled EXPERIMENTAL/CONFIGURABLE and are not field measurements. */
+export const phase1Scenario = {
+  /** Effective PCU length (m), EXPERIMENTAL scenario value for storage model. */
+  effectivePcuLengthM: 5.0,
+  /** Standstill gap (m), EXPERIMENTAL scenario value for storage model. */
+  standstillGapM: 2.0,
+  /** CONFIGURABLE default when OSM lanes tag is missing. */
+  defaultLanesWhenMissing: 1,
 } as const;
 
 export const signalSettings = {
