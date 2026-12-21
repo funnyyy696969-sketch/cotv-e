@@ -2,13 +2,15 @@ import {
   classifyEmergency,
   parseOverpassHospitals,
   scoreHospital,
+  compareHospitals,
   requiredTreatment,
   checkTreatmentCompatibility,
 } from "./hospitalDiscovery";
-import { buildGraph, snapToRoad, insertAccessNode, addForecourtConnector, validateNetwork, type BuiltGraph } from "./network";
+import { buildGraph, snapToRoad, insertAccessNode, validateNetwork, findHospitalGate, snapAtNode, type BuiltGraph } from "./network";
 import { buildFootprints, type RawBuilding } from "./buildings";
-import { approachTimeToSnap, astar, exitTimeFromSnap } from "./baselines";
+import { astar, exitTimeFromSnap } from "./baselines";
 import { settings, classifyCriticality, criticalityConfig, emergencyRules, type EmergencyKindLabel } from "./config";
+import { hungarianMinCost } from "./assignment";
 import { getController } from "./simulation";
 import type { Classification, HospitalCandidate, LatLng, NetworkValidation } from "./types";
 import type { QuickTrainResult } from "./ppo";
@@ -71,7 +73,7 @@ interface FlowDeps {
     | {
         ok: true;
         network: {
-          ways: { id: number; nodes: { id: number; lat: number; lng: number }[]; oneway: boolean; type: string; maxspeed: number | null; lanes: number | null }[];
+          ways: { id: number; nodes: { id: number; lat: number; lng: number }[]; oneway: boolean; type: string; maxspeed: number | null; lanes: number | null; privateAccess?: boolean }[];
           signals: { lat: number; lng: number }[];
           restrictions: { viaLat: number; viaLng: number; fromWay: number; toWay: number; restriction: string }[];
           source: "osm";
@@ -95,6 +97,8 @@ interface FlowDeps {
   >;
   /** configured escalation policy for uncertain classification */
   uncertainAsCritical?: boolean;
+  /** optional scenario deadline budget B_i (s). Not a clinical threshold. */
+  scenarioBudgetS?: number;
   /** allow the existing real network to be reused for a further emergency */
   reuseNetwork?: boolean;
 }
@@ -200,11 +204,11 @@ export async function runDispatchFlow(
   // ---- patient snapping to a REAL road ----
   const px = (patient.lng - built.projection.center.lng) * built.projection.mPerDegLng;
   const py = (patient.lat - built.projection.center.lat) * built.projection.mPerDegLat;
-  const patientSnap = snapToRoad(built.graph, built.projection, px, py, settings.maxSnapM);
+  const patientSnap = snapToRoad(built.graph, built.projection, px, py, settings.maxSnapM, (e) => !e.privateAccess);
   if (!patientSnap) {
     return {
       ok: false, graph: built, candidates: [],
-      error: `No valid road route found: there is no OSM road within ${settings.maxSnapM} m of the selected location. Place the emergency on or beside a road and dispatch again.`,
+      error: `No valid road route found: there is no public OSM road within ${settings.maxSnapM} m of the selected location. Place the emergency on or beside a public road and dispatch again.`,
     };
   }
   const patientAccessNode = insertAccessNode(built.graph, patientSnap, "patient-access");
@@ -271,18 +275,22 @@ export async function runDispatchFlow(
   const doorFor = (c: HospitalCandidate): { node: number; distanceM: number } | null => {
     const cached = ctrl.hospitalDoors.get(c.id);
     if (cached !== undefined) return { node: cached, distanceM: c.access?.distanceM ?? 0 };
-    const hx = (c.lng - built!.projection.center.lng) * built!.projection.mPerDegLng;
-    const hy = (c.lat - built!.projection.center.lat) * built!.projection.mPerDegLat;
-    const snap = snapToRoad(built!.graph, built!.projection, hx, hy, settings.maxSnapM * 4);
-    if (!snap) return null;
-    const accessNode = insertAccessNode(built!.graph, snap, `hospital-access:${c.id}`);
-    const door = addForecourtConnector(built!.graph, accessNode, hx, hy, `hospital-door:${c.id}`);
-    c.access = snap;
-    ctrl.hospitalDoors.set(c.id, door);
-    if (snap.distanceM > 1) {
-      ctrl.log("access", `${c.name}: modelled hospital forecourt connector — ${snap.distanceM.toFixed(0)} m service road from the building to its road access point (not an OSM way).`);
+    const gate = findHospitalGate(built!.graph, built!.projection, c, settings.maxSnapM * 4);
+    if (!gate) return null;
+    if (gate.kind === "node") {
+      c.access = gate.snap;
+      ctrl.hospitalDoors.set(c.id, gate.nodeId);
+      ctrl.log("access", `${c.name}: ambulance gate is on the public road where the hospital access road meets it (${gate.snap.distanceM.toFixed(0)} m from the hospital point). Fleet starts at this gate.`);
+      return { node: gate.nodeId, distanceM: gate.snap.distanceM };
     }
-    return { node: door, distanceM: snap.distanceM };
+    const accessNode = insertAccessNode(built!.graph, gate.snap, `hospital-access:${c.id}`);
+    const anchored = snapAtNode(built!.graph, accessNode, gate.snap.distanceM) ?? gate.snap;
+    c.access = anchored;
+    ctrl.hospitalDoors.set(c.id, accessNode);
+    if (gate.snap.distanceM > 1) {
+      ctrl.log("access", `${c.name}: road access point is ${gate.snap.distanceM.toFixed(0)} m from the hospital building point. Routes use public roads only.`);
+    }
+    return { node: accessNode, distanceM: gate.snap.distanceM };
   };
 
   type Reachable = { cand: HospitalCandidate; door: number; accessCost: number; accessDistance: number };
@@ -294,7 +302,7 @@ export async function runDispatchFlow(
       excluded.push({ name: c.name, reason: `no OSM road within ${settings.maxSnapM * 4} m of the facility` });
       continue;
     }
-    const approach = approachTimeToSnap(built.graph, patientAccessNode, c.access!);
+    const approach = astar(built.graph, patientAccessNode, door.node);
     if (!approach) {
       excluded.push({ name: c.name, reason: "the patient cannot reach this facility on the directed road network" });
       continue;
@@ -311,7 +319,7 @@ export async function runDispatchFlow(
       error: `No valid road route found to any treatment-capable hospital. ${excluded.length} candidate(s) could not be connected to the ${settings.networkRadiusM} m OSM network.`,
     };
   }
-  reachable.sort((a, b) => (b.cand.scores?.total ?? 0) - (a.cand.scores?.total ?? 0));
+  reachable.sort((a, b) => compareHospitals(a.cand, b.cand));
   const pool = reachable.slice(0, MAX_HOSPITALS);
 
   // ---- SIMULATED fleet, based at hospitals (Rule 1/3) ----
@@ -345,23 +353,36 @@ export async function runDispatchFlow(
     };
   }
 
-  // ---- choose the ambulance: least REAL road travel time hospital → patient ----
-  let bestUnit: { unitId: string; homeId: string; door: number; cost: number } | null = null;
+  // ---- choose the ambulance: Hungarian minimum-cost matching on road travel time ----
+  // One incident row, one column per available eligible unit. Ineligible or
+  // unreachable pairs are null and never assigned.
+  const unitRows: { unitId: string; homeId: string; door: number; cost: number }[] = [];
+  const costRow: (number | null)[] = [];
   for (const u of availableUnits) {
     const r = pool.find((x) => x.cand.id === u.homeHospitalId);
-    if (!r) continue;
+    if (!r) {
+      unitRows.push({ unitId: u.id, homeId: u.homeHospitalId, door: -1, cost: NaN });
+      costRow.push(null);
+      continue;
+    }
     const exit = astarTracking(built, r.door, patientAccessNode);
-    if (!exit) continue;
-    if (!bestUnit || exit.cost < bestUnit.cost) {
-      bestUnit = { unitId: u.id, homeId: u.homeHospitalId, door: r.door, cost: exit.cost };
+    if (!exit) {
+      unitRows.push({ unitId: u.id, homeId: u.homeHospitalId, door: r.door, cost: NaN });
+      costRow.push(null);
+    } else {
+      unitRows.push({ unitId: u.id, homeId: u.homeHospitalId, door: r.door, cost: exit.cost });
+      costRow.push(exit.cost);
     }
   }
-  if (!bestUnit) {
+  const match = hungarianMinCost([costRow]);
+  const chosenIndex = match.feasible ? match.assignment[0] : -1;
+  if (!match.feasible || chosenIndex < 0) {
     return {
       ok: false, graph: built, candidates,
       error: "No valid road route found from any hospital with an available ambulance to the patient on the OSM network.",
     };
   }
+  const bestUnit = unitRows[chosenIndex];
   const dispatchHosp = pool.find((r) => r.cand.id === bestUnit!.homeId)!.cand;
 
   // ---- destination hospital: best treatment match reachable from the patient ----
@@ -382,6 +403,7 @@ export async function runDispatchFlow(
   await new Promise((r) => setTimeout(r, 30));
   const result = ctrl.dispatch({
     ambulanceId: bestUnit.unitId,
+    scenarioBudgetS: deps.scenarioBudgetS,
     patient,
     emergencyText,
     emergencyKind: kind,
@@ -413,7 +435,7 @@ export async function runDispatchFlow(
     capabilityVerified,
     routeLabel: `${dispatchHosp.name} → Patient → ${destination.cand.name}`,
     etaToPatientS: result.leg1?.estimatedTime ?? null,
-    etaToHospitalS: destination.cand.scores?.roadTravelTime ?? null,
+    etaToHospitalS: (destination.cand.scores?.roadTravelTime ?? -1) >= 0 ? destination.cand.scores!.roadTravelTime : null,
     eligibleHospitals: eligible.length,
     excludedHospitals: excluded.length,
     availableAmbulances: availableUnits.length,
