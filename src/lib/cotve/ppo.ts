@@ -2,6 +2,7 @@ import { makeRng, settings, trafficSettings } from "./config";
 import type { RoadGraph } from "./types";
 import { edgeTravelTime, isTurnAllowed } from "./network";
 import { dist } from "./geo";
+import { routingRewardConfig, routingStepReward, goalReward, failureReward } from "./reward";
 
 /**
  * Proximal Policy Optimization — the ONLY RL method in CoTV-E.
@@ -172,7 +173,7 @@ export function buildCriticInput(ctx: RouteCtx, u: number, progress: number, out
 
 // ---------- rollout + update ----------
 
-const GAMMA = 0.95;
+const GAMMA = routingRewardConfig.gamma;
 const CLIP_EPS = 0.2;
 const ENT_COEF = 0.02;
 const VF_COEF = 0.5;
@@ -204,12 +205,12 @@ function runEpisode(agent: PpoAgent, ctx: RouteCtx, start: number, rng: () => nu
   let totalReward = 0;
   const candBuf = new Float32Array(ACTOR_IN);
   const criticBuf = new Float32Array(CRITIC_IN);
-  const normTime = 120;
 
   for (let step = 0; step < maxSteps; step++) {
     if (node === ctx.dest) {
-      rewards.push(10);
-      totalReward += 10;
+      const bonus = goalReward();
+      rewards.push(bonus);
+      totalReward += bonus;
       break;
     }
     const outs = ctx.graph.out.get(node) ?? [];
@@ -220,7 +221,7 @@ function runEpisode(agent: PpoAgent, ctx: RouteCtx, start: number, rng: () => nu
     const prevEdge = takenEdges.length ? ctx.graph.edgesById.get(takenEdges[takenEdges.length - 1])! : null;
     for (const eId of outs) {
       const e = ctx.graph.edgesById.get(eId)!;
-      if (e.blocked) continue;
+      if (e.blocked || e.privateAccess) continue;
       if (prevEdge && !isTurnAllowed(ctx.graph, prevEdge, e)) continue;
       const relaxed = e.to === prev || recent.has(e.to);
       cand.push({ v: e.to, e: eId, revisit: recent.has(e.to), relaxed });
@@ -252,12 +253,18 @@ function runEpisode(agent: PpoAgent, ctx: RouteCtx, start: number, rng: () => nu
 
     const chosen = cand[action];
     const e = ctx.graph.edgesById.get(chosen.e)!;
-    let r = (dist(ctx.graph.nodesById.get(node)!.x, ctx.graph.nodesById.get(node)!.y, ctx.graph.nodesById.get(ctx.dest)!.x, ctx.graph.nodesById.get(ctx.dest)!.y) -
-      dist(ctx.graph.nodesById.get(chosen.v)!.x, ctx.graph.nodesById.get(chosen.v)!.y, ctx.graph.nodesById.get(ctx.dest)!.x, ctx.graph.nodesById.get(ctx.dest)!.y)) /
-      ctx.maxDist;
-    r -= 0.02 * (edgeTravelTime(e) / normTime);
-    r -= 0.05 * e.density;
-    if (chosen.relaxed) r -= 0.2;
+    const fromNode = ctx.graph.nodesById.get(node)!;
+    const toNode = ctx.graph.nodesById.get(chosen.v)!;
+    const destNode = ctx.graph.nodesById.get(ctx.dest)!;
+    const progressDeltaM = dist(fromNode.x, fromNode.y, destNode.x, destNode.y)
+      - dist(toNode.x, toNode.y, destNode.x, destNode.y);
+    const r = routingStepReward({
+      progressDeltaM,
+      maxDistM: ctx.maxDist,
+      edgeTravelTimeS: edgeTravelTime(e),
+      edgeDensity: e.density,
+      relaxedMove: chosen.relaxed,
+    });
     samples.push({ candInputs: concatInputs(inputs), K: inputs.length, action, oldLogProb: logProb, criticIn: criticBuf.slice(), ret: 0 });
     rewards.push(r);
     totalReward += r;
@@ -266,9 +273,10 @@ function runEpisode(agent: PpoAgent, ctx: RouteCtx, start: number, rng: () => nu
     takenEdges.push(chosen.e);
     if (visited.filter((n) => n === node).length > 4) break; // loop guard
   }
-  if (node !== ctx.dest && (rewards.length === 0 || rewards[rewards.length - 1] !== 10)) {
-    rewards.push(-5);
-    totalReward -= 5;
+  if (node !== ctx.dest && (rewards.length === 0 || rewards[rewards.length - 1] !== routingRewardConfig.goalBonus)) {
+    const penalty = failureReward();
+    rewards.push(penalty);
+    totalReward += penalty;
   }
   // discounted returns
   let g = 0;
@@ -464,7 +472,7 @@ export function ppoRoute(
     const cand: { v: number; e: number; relaxed: boolean }[] = [];
     for (const eId of outs) {
       const e = ctx.graph.edgesById.get(eId)!;
-      if (e.blocked) continue; // blocked roads are never valid actions
+      if (e.blocked || e.privateAccess) continue; // blocked/private roads are never valid-through actions
       if (e.to === prev || visited.has(e.to)) continue; // mask: no backtrack / revisit
       if (prevEdge && !isTurnAllowed(ctx.graph, prevEdge, e)) continue; // real restrictions
       cand.push({ v: e.to, e: eId, relaxed: false });
@@ -474,7 +482,7 @@ export function ppoRoute(
       // (closest to the destination), counted as a relaxed/invalid step
       const visitedOpts = outs
         .map((eId) => ctx.graph.edgesById.get(eId)!)
-        .filter((e) => !e.blocked && (!prevEdge || isTurnAllowed(ctx.graph, prevEdge, e)))
+        .filter((e) => !e.blocked && !e.privateAccess && (!prevEdge || isTurnAllowed(ctx.graph, prevEdge, e)))
         .map((e) => ({ v: e.to, e: e.id, relaxed: true }));
       visitedOpts.sort((a, b) => {
         const na = ctx.graph.nodesById.get(a.v)!;
