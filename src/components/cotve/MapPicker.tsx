@@ -64,6 +64,9 @@ function useNetworkOverlay(simVersion: number, patient: { lat: number; lng: numb
     const seen = new Set<string>();
     const roads: [number, number][][] = [];
     for (const e of g.edges) {
+      // Never draw a synthetic connector as a real OSM road. Routes must stay
+      // on the road network, so a straight line through buildings cannot appear.
+      if (e.wayId <= 0) continue;
       // two-way roads exist as two mirrored directed edges — draw once
       const key = `${e.wayId}:${Math.min(e.from, e.to)}:${Math.max(e.from, e.to)}`;
       if (seen.has(key)) continue;
@@ -245,7 +248,7 @@ export default function MapPicker() {
             radius={6}
             pathOptions={{ color: "#22c55e", fillColor: "#22c55e", fillOpacity: 0.9, weight: 2 }}
           >
-            <Tooltip direction="top" offset={[0, -6]}>Ambulance departure point (hospital door)</Tooltip>
+            <Tooltip direction="top" offset={[0, -6]}>Ambulance departure point (hospital gate)</Tooltip>
           </CircleMarker>
         )}
 
@@ -259,12 +262,12 @@ export default function MapPicker() {
           </>
         )}
         {selected && hospitalAccess && (
-          <>
-            <Polyline positions={[[selected.lat, selected.lng], hospitalAccess]} pathOptions={{ color: "#f8fafc", weight: 1.5, dashArray: "4 4" }} />
-            <Marker position={hospitalAccess} icon={accessIcon("#7dd3fc")}>
-              <Tooltip direction="top">Destination hospital road door</Tooltip>
-            </Marker>
-          </>
+          // No straight connector from the hospital point to its gate: that
+          // line would cut through buildings. The gate marker sits on the
+          // public road; the route itself follows real roads only.
+          <Marker position={hospitalAccess} icon={accessIcon("#7dd3fc")}>
+            <Tooltip direction="top">Destination hospital gate (public road)</Tooltip>
+          </Marker>
         )}
 
         {/* blocked roads (SIMULATED accidents) in red, real geometry */}
@@ -279,7 +282,7 @@ export default function MapPicker() {
       </MapContainer>
 
       <div className="pointer-events-none absolute bottom-2 left-2 z-[500] max-w-[calc(100%-3rem)] rounded-md bg-background/85 px-2 py-1 text-[11px] leading-snug text-muted-foreground shadow">
-        Click the map or search a place to place the active emergency · blue = real OSM roads used by the simulation · orange = active route · green = ambulance home hospital · red = emergency · grey/green labels = simulated ambulances at their hospitals
+        Click the map or search a place to place the active emergency · blue = real OSM roads used by the simulation · orange = active route (public roads only) · green = ambulance home hospital and gate · red = emergency · grey/green labels = simulated ambulances at their hospital gates
       </div>
     </div>
   );
