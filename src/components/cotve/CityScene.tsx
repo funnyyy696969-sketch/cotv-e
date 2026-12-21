@@ -98,7 +98,22 @@ function roofColorFor(kind: string, base: [number, number, number]): [number, nu
 interface SubSeg {
   ax: number; az: number; bx: number; bz: number; len: number; width: number; major: boolean; blocked: boolean;
 }
-interface SignalHead { nodeId: number; axis: 0 | 1; x: number; z: number; yaw: number; width: number; }
+interface SignalHead {
+  nodeId: number;
+  axis: 0 | 1;
+  /** stop-line point on the road centreline */
+  x: number;
+  z: number;
+  /** travel direction of the approaching lane (scene x, z) */
+  dx: number;
+  dz: number;
+  /** rotation about Y: local x runs along the approach travel direction */
+  yaw: number;
+  /** lateral offset of the pole to the left of the approach */
+  sideX: number;
+  sideZ: number;
+  width: number;
+}
 
 /** One sub-segment per polyline segment of every edge — ambulance movement,
  * road rendering, lane markings and the route ribbon all share this exact
@@ -117,33 +132,42 @@ function buildSubSegs(graph: RoadGraph): SubSeg[] {
   return out;
 }
 
-/** Real traffic-signal heads placed on the APPROACH of each axis (not in the
- * middle of the junction), each facing the oncoming traffic lane. */
+/** Real traffic-signal heads placed at the stop line of EVERY incoming
+ * approach (not in the middle of the junction). Opposite approaches of the
+ * same axis have opposite travel directions, so averaging them would cancel
+ * out and drop the head on the junction centre; each approach direction gets
+ * its own head on the left side of the road, facing the oncoming traffic. */
 function buildSignalHeads(graph: RoadGraph): SignalHead[] {
   const heads: SignalHead[] = [];
   for (const n of graph.nodes) {
-    if (!n.signalized || !n.signalAxes) continue;
-    for (const axis of [0, 1] as const) {
-      const dirs = n.signalAxes[axis];
-      if (dirs.length === 0) continue;
-      let dx = 0, dz = 0;
-      let wSum = 0;
-      for (const eId of dirs) {
-        const e = graph.edgesById.get(eId)!;
-        const o = graph.nodesById.get(e.to)!;
-        const len = Math.hypot(o.x - n.x, o.y - n.y) || 1;
-        dx += (o.x - n.x) / len;
-        dz += (o.y - n.y) / len;
-        wSum += ROAD_WIDTH[e.highwayType] ?? 4;
-      }
-      const m = Math.hypot(dx, dz) || 1;
-      dx /= m; dz /= m;
-      // head sits just past the stop line on the outgoing side, facing back
-      // toward the intersection so approaching traffic sees the lenses.
-      const off = 7;
+    if (!n.signalized) continue;
+    const seen = new Set<string>();
+    for (const e of graph.edges) {
+      if (e.to !== n.id) continue;
+      const p = graph.nodesById.get(e.from);
+      if (!p) continue;
+      const len = Math.hypot(n.x - p.x, n.y - p.y);
+      if (len < 0.5) continue;
+      const dx = (n.x - p.x) / len;
+      const dz = (n.y - p.y) / len;
+      const ang = (Math.atan2(n.y - p.y, n.x - p.x) * 180) / Math.PI;
+      const axis: 0 | 1 = Math.abs(Math.abs(ang) - 90) < 35 ? 0 : 1;
+      // one head per physical approach direction (dedupe parallel approaches)
+      const key = `${axis}:${Math.round(Math.atan2(dz, dx) / 0.12)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const width = ROAD_WIDTH[e.highwayType] ?? 4;
+      const side = width / 2 + 0.9;
+      const back = 5.5; // head sits just before the junction at the stop line
       heads.push({
-        nodeId: n.id, axis, x: n.x + dx * off, z: n.y + dz * off,
-        yaw: Math.atan2(dx, dz), width: Math.max(3, wSum / dirs.length),
+        nodeId: n.id, axis,
+        x: n.x - dx * back,
+        z: n.y - dz * back,
+        dx, dz,
+        yaw: Math.atan2(dz, dx),
+        sideX: -dz * side,
+        sideZ: dx * side,
+        width,
       });
     }
   }
@@ -349,10 +373,10 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
       });
       laneRef.current.instanceMatrix.needsUpdate = true;
     }
-    // signal poles + housings (existing structure, graphite finish)
+    // signal poles + housings (graphite finish, on the left of each approach)
     if (poleRef.current) {
       heads.forEach((h, i) => {
-        tmpM.makeTranslation(h.x, 3, h.z);
+        tmpM.makeTranslation(h.x + h.sideX, 3, h.z + h.sideZ);
         poleRef.current.setMatrixAt(i, tmpM);
       });
       poleRef.current.instanceMatrix.needsUpdate = true;
@@ -360,8 +384,8 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
     if (housingRef.current) {
       heads.forEach((h, i) => {
         tmpQ.setFromAxisAngle(E_UP, -h.yaw);
-        tmpV.set(h.x, 5.4, h.z);
-        tmpS.set(1, 2.6, 0.5);
+        tmpV.set(h.x + h.sideX, 5.4, h.z + h.sideZ);
+        tmpS.set(0.55, 2.6, 1.1); // thin along travel, wide across
         tmpM.compose(tmpV, tmpQ, tmpS);
         housingRef.current.setMatrixAt(i, tmpM);
       });
@@ -386,8 +410,8 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
         for (let k = 0; k < CROSS_PER_HEAD; k++) {
           const off = -half + (2 * half * k) / (CROSS_PER_HEAD - 1);
           // stripe sits just beyond the stop line, across the approach
-          const px = h.x + Math.sin(h.yaw) * 2.4 + Math.cos(h.yaw) * off;
-          const pz = h.z + Math.cos(h.yaw) * 2.4 - Math.sin(h.yaw) * off;
+          const px = h.x + h.dx * 2.4 - h.dz * off;
+          const pz = h.z + h.dz * 2.4 + h.dx * off;
           tmpQ.setFromAxisAngle(E_UP, -h.yaw);
           tmpV.set(px, 0.16, pz);
           tmpS.set(2.0, 0.02, 0.6); // zebra: long along travel, spaced across
@@ -401,12 +425,13 @@ function CitySceneInner({ zoomRef }: { zoomRef: React.MutableRefObject<number> }
       }
       crossRef.current.instanceMatrix.needsUpdate = true;
     }
-    // lenses: 3 stacked per head (red top, amber mid, green bottom)
+    // lenses: 3 stacked per head (red top, amber mid, green bottom), on the
+    // face of the head that looks back toward the approaching traffic
     const placeLens = (ref: React.MutableRefObject<THREE.InstancedMesh>, yOff: number) => {
       if (!ref.current) return;
       heads.forEach((h, i) => {
-        const fx = h.x - Math.sin(h.yaw) * 0.3;
-        const fz = h.z - Math.cos(h.yaw) * 0.3;
+        const fx = h.x + h.sideX - h.dx * 0.32;
+        const fz = h.z + h.sideZ - h.dz * 0.32;
         tmpQ.setFromAxisAngle(E_UP, -h.yaw);
         tmpV.set(fx, 5.4 + yOff, fz);
         tmpS.set(0.62, 0.62, 0.25);
