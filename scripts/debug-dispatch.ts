@@ -56,7 +56,7 @@ const ENDPOINTS = [
   "https://overpass-api.de/api/interpreter",
   "https://overpass.kumi.systems/api/interpreter",
 ];
-const ROAD_TYPES = "motorway|trunk|primary|secondary|tertiary|residential|unclassified|living_street";
+const ROAD_TYPES = "motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|tertiary_link|residential|unclassified|living_street|service";
 
 async function overpass(q: string, label: string): Promise<{ elements: OverpassEl[]; ms: number; via: string }> {
   let lastErr: Error | null = null;
@@ -146,6 +146,7 @@ async function main() {
         type: tags.highway ?? "residential",
         maxspeed: null as number | null,
         lanes: Number.isFinite(lanes as number) ? lanes : null,
+        privateAccess: tags.access === "private" || tags.access === "no" || tags.motor_vehicle === "private" || tags.motor_vehicle === "no",
       };
     });
     return {
