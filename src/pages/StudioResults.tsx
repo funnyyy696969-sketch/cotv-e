@@ -148,6 +148,10 @@ export default function StudioResults() {
     const invalidActions = legs.reduce((a, l) => a + l.invalidActions, 0);
     const ppoRouted = /ppo/i.test(routingMode);
     const tripsCompleted = complete ? 1 : 0;
+    // Phantom Green Light: an emergency priority request refused because the
+    // receiving link had less than one PCU free (downstream PCU storage check)
+    const prevented = metrics.phantomGreenPrevented ?? 0;
+    const requests = metrics.signalRequests;
     return {
       // completed journeys / journeys dispatched (this record is one journey)
       systemSuccess: pct(tripsCompleted, 1),
@@ -159,7 +163,8 @@ export default function StudioResults() {
       congestionAvoidance: null,
       gridlockDetection: null,
       gridlockClearance: null,
-      downstreamClearance: null,
+      // priority requests granted with downstream receiving space free
+      downstreamClearance: requests > 0 ? pct(Math.max(0, requests - prevented), requests) : null,
       unsafeEntryPrevention: null,
       routeCompletion: complete ? pct(planned, planned) : pct(routed, planned),
       successfulTrips: pct(tripsCompleted, 1),
@@ -182,6 +187,8 @@ export default function StudioResults() {
         meanDensity: 0,
         densityBuckets: [] as { name: string; edges: number }[],
         avgSpeed: 0,
+        stoppedAtRed: 0,
+        redLightCrossings: 0,
       };
     }
     const vehicles = ctrl.traffic?.vehicles ?? [];
@@ -205,6 +212,7 @@ export default function StudioResults() {
       edges: buckets[i],
     }));
     const avgSpeed = vehicles.length ? vehicles.reduce((a, v) => a + v.speed * 3.6, 0) / vehicles.length : 0;
+    const report = ctrl.traffic ? ctrl.traffic.trafficReport() : null;
     return {
       live: true,
       vehicles: vehicles.length,
@@ -213,8 +221,17 @@ export default function StudioResults() {
       meanDensity,
       densityBuckets,
       avgSpeed,
+      stoppedAtRed: report?.stoppedAtRed ?? 0,
+      redLightCrossings: report?.redLightCrossings ?? 0,
     };
   }, [ctrl, live]);
+
+  // Unsafe intersection entry prevention: simulated vehicles that reached a red
+  // stop line / red-light crossings counted by the traffic simulator
+  const unsafeEntryRate =
+    traffic.live && traffic.stoppedAtRed + traffic.redLightCrossings > 0
+      ? (100 * traffic.stoppedAtRed) / (traffic.stoppedAtRed + traffic.redLightCrossings)
+      : null;
 
   const legData = useMemo(() => {
     if (!metrics) return [];
@@ -443,18 +460,18 @@ export default function StudioResults() {
           {/* ---------------- gridlock ---------------- */}
           <Panel
             title="Gridlock detection & clearance"
-            subtitle="This engine simulates congestion but has no gridlock detector or clearance controller"
+            subtitle="Spillback check on every emergency priority approach: a green is refused when the receiving link has less than one PCU free"
           >
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <ProgressRing
                 value={rings.gridlockDetection}
                 title="Gridlock Detection Accuracy"
-                inactiveReason="No gridlock detector in this engine"
+                inactiveReason="No labelled ground truth exists; the spillback detector is simulated"
               />
               <ProgressRing
                 value={rings.gridlockClearance}
                 title="Gridlock Clearance Success Rate"
-                inactiveReason="No clearance control in this engine"
+                inactiveReason="Clearance is preventive (green withheld); later queue dissipation is not tracked"
               />
             </div>
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -473,30 +490,42 @@ export default function StudioResults() {
                 value={traffic.live ? `${traffic.avgSpeed.toFixed(1)} km/h` : "—"}
                 hint={traffic.live ? "Across all simulated vehicles" : "Live snapshot only"}
               />
-              <Kpi label="Average gridlock resolution time" value="—" hint="No gridlock events are recorded" />
+              <Kpi
+                label="Phantom greens prevented"
+                value={String(metrics.phantomGreenPrevented ?? 0)}
+                hint="Emergency green refused: downstream link below 1 PCU free"
+              />
             </div>
           </Panel>
 
           {/* ---------------- downstream clearance ---------------- */}
           <Panel
             title="Downstream clearance"
-            subtitle="Intersections are signal-controlled; downstream queue clearance is not modelled"
+            subtitle="Emergency green is refused when the receiving link has less than one PCU free (downstream PCU storage check)"
           >
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <ProgressRing
                 value={rings.downstreamClearance}
                 title="Downstream Clearance Success Rate"
-                inactiveReason="No downstream queue controller in this engine"
+                subtitle="Priority requests granted with downstream receiving space free"
+                inactiveReason="No emergency priority request was made in this run"
               />
               <ProgressRing
-                value={rings.unsafeEntryPrevention}
+                value={unsafeEntryRate ?? rings.unsafeEntryPrevention}
                 title="Unsafe Intersection Entry Prevention Rate"
-                inactiveReason="Red-light entry is not simulated"
+                subtitle="Simulated vehicles held at red stop lines"
+                inactiveReason="Needs a live traffic snapshot; saved trips keep no vehicle state"
               />
             </div>
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <Kpi label="Priority requests" value={String(metrics.signalRequests)} hint="Signal priority requests for this run" />
+              <Kpi label="Stopped at red (live)" value={traffic.live ? String(traffic.stoppedAtRed) : "—"} hint="Simulated vehicles held at a red stop line" />
+              <Kpi label="Red-light crossings (live)" value={traffic.live ? String(traffic.redLightCrossings) : "—"} hint="Vehicles counted crossing on red (0 when rules hold)" />
+            </div>
             <p className="mt-3 text-[11px] leading-relaxed text-slate-400">
-              The signal controller only preempts the ambulance's own approach (green hold + all-red clearance). Vehicle-level
-              downstream release and unsafe entry detection are outside its scope, so no percentage is reported.
+              Ambient vehicles and the ambulance obey the same simulated signal state. A vehicle before the stop line brakes and
+              holds on red; a vehicle already past the line clears the junction. The queue-spillback check computes free
+              downstream PCU space from the lane-storage model and the simulated vehicles.
             </p>
           </Panel>
 
@@ -679,18 +708,18 @@ export default function StudioResults() {
               <ProgressRing
                 value={rings.gridlockClearance}
                 title="Gridlock Clearance"
-                inactiveReason="Not modelled"
+                inactiveReason="Clearance is preventive; later queue dissipation is not tracked"
               />
               <ProgressRing
                 value={rings.downstreamClearance}
                 title="Downstream Clearance"
-                inactiveReason="Not modelled"
+                inactiveReason="No emergency priority request was made in this run"
               />
               <ProgressRing value={rings.routeSuccess} title="Route Success" />
               <ProgressRing
                 value={rings.collisionFree}
                 title="Collision-Free Operation"
-                inactiveReason="No collision detector in the traffic model"
+                inactiveReason="Vehicle gaps are enforced by a hard rule; no collision counter is recorded"
               />
             </div>
           </Panel>
