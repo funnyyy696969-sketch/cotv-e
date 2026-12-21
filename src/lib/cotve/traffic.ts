@@ -1,21 +1,43 @@
 import { makeRng, trafficSettings, vehicleKinds } from "./config";
+import { isTurnAllowed } from "./network";
 import type { RoadEdge, RoadGraph, VehicleKind, VehicleState } from "./types";
 
 /**
  * Lightweight traffic simulation. Vehicles follow connected directed edges
- * (no teleporting, no invalid transitions), slow down with congestion and
- * keep a simple gap to the vehicle ahead on the same edge. Congestion per
- * edge (density 0..1) feeds back into edge travel times -> GNN features ->
+ * (no teleporting, no invalid transitions), slow down with congestion, keep
+ * a safe gap to the vehicle ahead on the same edge, stop at red signals, skip
+ * blocked/private road segments and do not make immediate U-turns. Congestion
+ * per edge (density 0..1) feeds back into edge travel times -> GNN features ->
  * routing. This is simulated traffic, clearly labeled as such.
  */
+
+/** Edges ambient traffic may use: public roads that are not closed. */
+function isPassableEdge(e: RoadEdge): boolean {
+  return !e.blocked && !e.privateAccess;
+}
+
 /** Default fleet size grows with the road network: small graphs (unit-test
  * lattices) keep a modest fleet, dense real networks get a large fleet so
  * every road carries visible traffic and queues form at signals. */
 export function defaultVehicleCount(graph: RoadGraph): number {
   const n = graph.edges.length;
-  const base = Math.round(n * 0.35);
+  const base = Math.round(n * 0.5);
   const dense = Math.round(Math.max(0, n - 500) * 3);
   return Math.min(trafficSettings.vehicleCount, Math.max(44, base + dense));
+}
+
+export interface TrafficReport {
+  total: number;
+  moving: number;
+  stopped: number;
+  /** vehicles stopped on the stop line of a red signal */
+  stoppedAtRed: number;
+  /** vehicles currently on a closed (accident) edge */
+  onBlockedEdges: number;
+  /** vehicles currently on a private-access edge */
+  onPrivateEdges: number;
+  /** cumulative red-light crossings counted by the simulator (0 when rules hold) */
+  redLightCrossings: number;
 }
 
 export class TrafficSimulator {
@@ -23,6 +45,8 @@ export class TrafficSimulator {
   /** optional check set by the controller: true when a vehicle arriving from
    * `fromNodeId` may cross `nodeId` (ambient vehicles obey the signals) */
   canPass: ((nodeId: number, fromNodeId: number) => boolean) | null = null;
+  /** guard counter: edges changed into a junction while the approach was red */
+  redLightCrossings = 0;
   private rng: () => number;
   private graph: RoadGraph;
 
@@ -40,13 +64,15 @@ export class TrafficSimulator {
       motorway: 5, trunk: 5, primary: 4.2, secondary: 3.2, tertiary: 2.4,
       residential: 1.5, unclassified: 1.5, living_street: 1.1, service: 0.8, demo: 1.5,
     };
-    if (g.edges.length === 0) return;
+    // Ambient traffic only spawns on public roads that are not closed.
+    const eligible = g.edges.filter(isPassableEdge);
+    if (eligible.length === 0) return;
     // Group the two directed edges of every two-way road into one road pair.
     // A vehicle picks a road pair (weighted by class and length) and then a
     // direction with the FEWEST vehicles so far, so every two-way road carries
     // traffic both ways — never one direction only.
     const groups = new Map<string, RoadEdge[]>();
-    for (const e of g.edges) {
+    for (const e of eligible) {
       const key = `${e.wayId}:${Math.min(e.from, e.to)}-${Math.max(e.from, e.to)}`;
       const list = groups.get(key);
       if (list) list.push(e);
@@ -89,13 +115,25 @@ export class TrafficSimulator {
       }
       return mix[0];
     };
+    // remember spawned positions per edge so no two vehicles start on top of
+    // each other (at least minGapM apart when the edge is long enough)
+    const placedPositions = new Map<number, number[]>();
     const spawnOn = (edge: RoadEdge) => {
       const m = pick();
       const color = m.colors[Math.floor(this.rng() * m.colors.length)];
+      const taken = placedPositions.get(edge.id) ?? [];
+      let pos = this.rng() * edge.length;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const p = this.rng() * edge.length;
+        if (taken.every((q) => Math.abs(q - p) >= trafficSettings.minGapM)) { pos = p; break; }
+        if (attempt === 7) pos = p;
+      }
+      taken.push(pos);
+      placedPositions.set(edge.id, taken);
       this.vehicles.push({
         id: this.vehicles.length,
         edgeId: edge.id,
-        pos: this.rng() * edge.length,
+        pos,
         speed: 0,
         color,
         kind: m.kind,
@@ -138,25 +176,76 @@ export class TrafficSimulator {
     }
   }
 
+  /** Speed allowed by congestion and by the vehicle ahead on the same edge.
+   * The gap limit uses v = sqrt(2 a d): the highest speed from which the
+   * vehicle can still brake to the minimum gap at brakeDecelMps2. */
   private targetSpeed(v: VehicleState, density: number, onEdge: VehicleState[]): number {
     const e = this.graph.edgesById.get(v.edgeId)!;
     const limit = Math.min(e.speedLimit, trafficSettings.vehicleMaxSpeed);
-    const byCongestion = limit * Math.max(trafficSettings.minSpeedFactor, 1 - 0.85 * density);
+    let target = limit * Math.max(trafficSettings.minSpeedFactor, 1 - trafficSettings.speedDensitySlope * density);
     // simple car-following: gap to nearest vehicle ahead on same edge
     // (only the vehicles on this edge are checked, not the whole fleet)
     let gap = Infinity;
     for (const o of onEdge) {
-      if (o === v || o.pos <= v.pos) continue;
+      if (o === v) continue;
+      // tie-break equal positions by id so two vehicles never ignore each other
+      if (o.pos < v.pos || (o.pos === v.pos && o.id < v.id)) continue;
       gap = Math.min(gap, o.pos - v.pos);
     }
-    if (gap < trafficSettings.minGapM) return 0;
-    if (gap < trafficSettings.minGapM * 2) return byCongestion * 0.4;
-    return byCongestion;
+    if (gap < Infinity) {
+      const free = gap - trafficSettings.minGapM;
+      if (free <= 0) return 0;
+      target = Math.min(target, Math.sqrt(2 * trafficSettings.brakeDecelMps2 * free));
+    }
+    return target;
+  }
+
+  /** Pick the next road at a junction: only public, open roads that allow the
+   * turn. An immediate U-turn back along the same road is avoided when any
+   * other legal exit exists. Returns null when the vehicle hit a dead end. */
+  private nextEdge(v: VehicleState, e: RoadEdge): RoadEdge | null {
+    const candidates: RoadEdge[] = [];
+    for (const id of this.graph.out.get(e.to) ?? []) {
+      const ne = this.graph.edgesById.get(id);
+      if (!ne || ne.id === e.id || !isPassableEdge(ne)) continue;
+      if (!isTurnAllowed(this.graph, e, ne)) continue;
+      candidates.push(ne);
+    }
+    const noUturn = candidates.filter((ne) => ne.to !== e.from);
+    const pool = noUturn.length ? noUturn : candidates;
+    if (pool.length === 0) return null;
+    return pool[Math.floor(this.rng() * pool.length)];
+  }
+
+  private removeFromList(map: Map<number, VehicleState[]>, v: VehicleState) {
+    const list = map.get(v.edgeId);
+    if (!list) return;
+    const i = list.indexOf(v);
+    if (i >= 0) list.splice(i, 1);
+  }
+
+  private addToList(map: Map<number, VehicleState[]>, v: VehicleState) {
+    const list = map.get(v.edgeId);
+    if (list) {
+      if (!list.includes(v)) list.push(v);
+    } else {
+      map.set(v.edgeId, [v]);
+    }
+  }
+
+  /** Move a vehicle to a random public open road (dead-end fallback). */
+  private respawn(v: VehicleState) {
+    const eligible = this.graph.edges.filter(isPassableEdge);
+    if (eligible.length === 0) { v.speed = 0; return; }
+    const ne = eligible[Math.floor(this.rng() * eligible.length)];
+    v.edgeId = ne.id;
+    v.pos = 0;
+    v.speed = 0;
   }
 
   tick(dt: number) {
     // group vehicles by edge once per tick so car-following stays fast with a
-    // large fleet
+    // large fleet; the lists are kept up to date as vehicles change edges
     const onEdge = new Map<number, VehicleState[]>();
     for (const v of this.vehicles) {
       const list = onEdge.get(v.edgeId);
@@ -166,42 +255,67 @@ export class TrafficSimulator {
     // red/stop state per edge, evaluated once per tick
     const redAt = new Map<number, boolean>();
     for (const v of this.vehicles) {
-      const e = this.graph.edgesById.get(v.edgeId)!;
+      const e = this.graph.edgesById.get(v.edgeId);
+      if (!e) {
+        this.removeFromList(onEdge, v);
+        this.respawn(v);
+        this.addToList(onEdge, v);
+        continue;
+      }
       let red = redAt.get(e.id);
       if (red === undefined) {
         red = !!(this.canPass && this.graph.nodesById.get(e.to)?.signalized && !this.canPass(e.to, e.from));
         redAt.set(e.id, red);
       }
       let target = this.targetSpeed(v, e.density, onEdge.get(v.edgeId) ?? [v]);
-      const remain = e.length - v.pos;
-      if (red) {
-        // brake and queue at the stop line; the queue moves again on green
-        if (remain < 16) target = Math.min(target, Math.max(0, (remain - 1.2) * 0.8));
-        if (remain <= 1.4) target = 0;
+      const stopLine = Math.max(0, e.length - trafficSettings.signalHoldBackM);
+      // A vehicle already past the stop line (it entered on green) clears the
+      // junction; only vehicles before the line stop for red.
+      const pastStopLine = v.pos > stopLine + 1e-6;
+      if (red && !pastStopLine) {
+        const toLine = stopLine - v.pos;
+        target = Math.min(
+          target,
+          toLine <= 0 ? 0 : Math.sqrt(2 * trafficSettings.brakeDecelMps2 * toLine),
+        );
       }
       // accelerate / decelerate toward target
-      if (v.speed < target) v.speed = Math.min(target, v.speed + 4 * dt);
-      else v.speed = Math.max(target, v.speed - 8 * dt);
+      if (v.speed < target) v.speed = Math.min(target, v.speed + trafficSettings.accelerateMps2 * dt);
+      else v.speed = Math.max(target, v.speed - trafficSettings.brakeDecelMps2 * dt);
       v.pos += v.speed * dt;
-      if (red && v.pos >= e.length - 1.2) {
-        // hold just before the red signal (never cross on red)
-        v.pos = e.length - 1.2;
+      if (red && !pastStopLine && v.pos >= stopLine) {
+        // hold at the stop line (never cross on red/yellow)
+        if (v.pos >= e.length) this.redLightCrossings++;
+        v.pos = stopLine;
         v.speed = 0;
-      } else if (v.pos >= e.length) {
-        // move to next connected edge (avoid immediate backtrack when possible)
-        const outs = (this.graph.out.get(e.to) ?? []).filter((id) => id !== v.edgeId);
-        const pool = outs.length ? outs : this.graph.out.get(e.to) ?? [];
-        if (pool.length === 0) {
-          // dead end: respawn on a random edge
-          const ne = this.graph.edges[Math.floor(this.rng() * this.graph.edges.length)];
-          v.edgeId = ne.id;
-          v.pos = 0;
-        } else {
-          v.edgeId = pool[Math.floor(this.rng() * pool.length)];
-          v.pos = 0;
-        }
-        v.speed *= 0.6;
+        continue;
       }
+      if (v.pos < e.length) continue;
+      // reached the junction at the end of this edge: pick the next road
+      const next = this.nextEdge(v, e);
+      if (!next) {
+        this.removeFromList(onEdge, v);
+        this.respawn(v);
+        this.addToList(onEdge, v);
+        continue;
+      }
+      // Do not enter the next road when its start is still occupied by a
+      // queued vehicle; hold at the junction until there is room (no overlap,
+      // and a queue cannot spill back through the whole edge).
+      let entryBlocked = false;
+      for (const o of onEdge.get(next.id) ?? []) {
+        if (o !== v && o.pos < trafficSettings.minGapM) { entryBlocked = true; break; }
+      }
+      if (entryBlocked) {
+        v.pos = e.length;
+        v.speed = 0;
+        continue;
+      }
+      this.removeFromList(onEdge, v);
+      v.edgeId = next.id;
+      v.pos = 0;
+      v.speed *= 0.6;
+      this.addToList(onEdge, v);
     }
     this.updateDensities();
   }
@@ -212,5 +326,38 @@ export class TrafficSimulator {
       if (v.edgeId === edgeId && v.pos > ambulancePos && v.pos - ambulancePos < 10) return true;
     }
     return false;
+  }
+
+  /** Live traffic-rule check for the HUD and tests. */
+  trafficReport(): TrafficReport {
+    let moving = 0;
+    let stopped = 0;
+    let stoppedAtRed = 0;
+    let onBlockedEdges = 0;
+    let onPrivateEdges = 0;
+    for (const v of this.vehicles) {
+      const e = this.graph.edgesById.get(v.edgeId);
+      if (!e) continue;
+      if (e.blocked) onBlockedEdges++;
+      if (e.privateAccess) onPrivateEdges++;
+      if (v.speed > 0.1) {
+        moving++;
+        continue;
+      }
+      stopped++;
+      const signalized = this.graph.nodesById.get(e.to)?.signalized;
+      if (signalized && this.canPass && !this.canPass(e.to, e.from) && e.length - v.pos <= 2.5) {
+        stoppedAtRed++;
+      }
+    }
+    return {
+      total: this.vehicles.length,
+      moving,
+      stopped,
+      stoppedAtRed,
+      onBlockedEdges,
+      onPrivateEdges,
+      redLightCrossings: this.redLightCrossings,
+    };
   }
 }
