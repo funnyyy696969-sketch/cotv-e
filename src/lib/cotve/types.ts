@@ -36,7 +36,13 @@ export interface RoadEdge {
   to: number;
   length: number; // meters, measured along geom
   highwayType: string;
-  speedLimit: number; // m/s
+  speedLimit: number; // m/s, converted from OSM maxspeed when present
+  /** Original OSM maxspeed text, preserved for provenance. */
+  speedLimitRaw?: string | null;
+  /** Original OSM speed unit; null when the tag was missing/unsupported. */
+  speedLimitUnit?: "km/h" | "mph" | null;
+  /** Source of speedLimit: OSM tag or approved configurable/default scenario. */
+  speedLimitSource?: "osm" | "configurable-default" | "access-scenario";
   baseTravelTime: number; // seconds
   oneway: boolean;
   /** dynamic congestion 0..1 (updated by traffic simulation) */
@@ -51,6 +57,8 @@ export interface RoadEdge {
   lanes: number | null;
   /** blocked in the current simulation (accident / closure) */
   blocked: boolean;
+  /** OSM access=private/no or motor_vehicle=private/no — not a through-route */
+  privateAccess?: boolean;
 }
 
 export interface TurnRestriction {
@@ -155,11 +163,17 @@ export interface HospitalCandidate {
 }
 
 export interface HospitalScores {
+  /** Road travel time in seconds; -1 means unavailable (never a placeholder). */
   roadTravelTime: number;
   roadDistance: number;
+  /** 1 = verified match, 0.5 = unknown/neutral, 0 = not matched. */
   specialtyMatch: number;
+  /** 1 = confirmed emergency, 0.5 = unknown/neutral, 0 = no. */
   emergencyBonus: number;
   completeness: number;
+  /** Capability tier: 3 verified, 2 emergency department, 1 general, 0 unverified. */
+  capabilityTier: number;
+  /** Ranking tier (same as capabilityTier); no unsupported weighted score. */
   total: number;
   notes: string[];
 }
