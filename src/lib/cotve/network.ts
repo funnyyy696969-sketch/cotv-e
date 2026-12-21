@@ -1,4 +1,4 @@
-import { settings, makeRng } from "./config";
+import { settings, makeRng, trafficSettings } from "./config";
 import { makeProjection, toLocal, toLatLng, dist, type Projection } from "./geo";
 import type {
   LatLng,
@@ -19,7 +19,15 @@ export interface RawWay {
   oneway: boolean;
   type: string;
   maxspeed: number | null;
+  /** Original OSM maxspeed text, when available. */
+  maxspeedRaw?: string | null;
+  /** Original OSM speed unit, when available. */
+  maxspeedUnit?: "km/h" | "mph" | null;
+  /** Explicit speed provenance. */
+  speedSource?: "osm" | "configurable-default" | "access-scenario";
   lanes: number | null;
+  /** private/no access way: kept on the map, never used for through-routing */
+  privateAccess?: boolean;
 }
 
 export interface RawRestriction {
@@ -43,11 +51,6 @@ export interface BuiltGraph {
   projection: Projection;
 }
 
-const SPEED_DEFAULTS: Record<string, number> = {
-  motorway: 27, trunk: 22, primary: 16, secondary: 13, tertiary: 11,
-  residential: 8, unclassified: 8, living_street: 6, service: 5, demo: 12,
-};
-
 function cumulative(pts: LocalPt[]): number[] {
   const cum = [0];
   for (let i = 1; i < pts.length; i++) {
@@ -63,11 +66,16 @@ function makeEdge(
   const cum = cumulative(geom);
   const length = cum[cum.length - 1];
   if (!Number.isFinite(length) || length <= 0.5) return null;
-  const speed = w.maxspeed ?? SPEED_DEFAULTS[w.type] ?? 10;
+  const speed = w.maxspeed ?? settings.defaultSpeeds[w.type] ?? 10;
+  const speedLimitSource = w.speedSource ?? (w.maxspeed !== null ? "osm" : "configurable-default");
   return {
     id, from, to, length, highwayType: w.type, speedLimit: speed,
+    speedLimitRaw: w.maxspeedRaw ?? null,
+    speedLimitUnit: w.maxspeedUnit ?? null,
+    speedLimitSource,
     baseTravelTime: length / speed, oneway: w.oneway, density,
     geom, cum, wayId: w.id, lanes: w.lanes, blocked: false,
+    privateAccess: w.privateAccess === true,
   };
 }
 
@@ -265,7 +273,7 @@ function boundsOf(nodes: RoadNode[]) {
 
 /** Synthetic DEMONSTRATION grid (never claimed as real geography): a GxG
  * lattice expressed as ways so it flows through the same builder. */
-export function generateDemoGrid(center: LatLng, seed = settings.seed): BuiltGraph {
+export function generateDemoGrid(center: LatLng, seed: number = settings.seed): BuiltGraph {
   const rng = makeRng(seed);
   const g = settings.demoGridSize;
   const sp = settings.demoGridSpacingM;
@@ -310,8 +318,25 @@ export function seedCongestion(graph: RoadGraph, rng: () => number) {
   }
 }
 
+/**
+ * Link speed from the simulation's own traffic state (Phase 1 approved design).
+ * v_link = min(speedLimit, vehicleMaxSpeed)
+ *          * max(minSpeedFactor, 1 - speedDensitySlope * density)
+ * The coefficients are EXPERIMENTAL simulation settings, not a calibrated
+ * Bengaluru travel-time model. BPR is not applied on top of this density.
+ */
+export function linkSpeedMps(e: RoadEdge): number {
+  const limit = Math.min(e.speedLimit, trafficSettings.vehicleMaxSpeed);
+  const factor = Math.max(
+    trafficSettings.minSpeedFactor,
+    1 - trafficSettings.speedDensitySlope * e.density,
+  );
+  return Math.max(1e-6, limit * factor);
+}
+
+/** Link travel time t = L / v_link. */
 export function edgeTravelTime(e: RoadEdge): number {
-  return e.baseTravelTime * (1 + 2 * e.density);
+  return e.length / linkSpeedMps(e);
 }
 
 /** Position + heading at arc position s along an edge's real geometry. */
@@ -331,10 +356,19 @@ export function edgePoseAt(e: RoadEdge, s: number): { x: number; y: number; head
 }
 
 /** Snap a geographical point to the nearest point on any road segment.
- * Returns null when farther than maxSnapM from every road. */
-export function snapToRoad(graph: RoadGraph, proj: Projection, x: number, y: number, maxSnapM: number): RoadSnap | null {
+ * An optional filter restricts the eligible edges (e.g. public roads only).
+ * Returns null when farther than maxSnapM from every eligible road. */
+export function snapToRoad(
+  graph: RoadGraph,
+  proj: Projection,
+  x: number,
+  y: number,
+  maxSnapM: number,
+  filter?: (e: RoadEdge) => boolean,
+): RoadSnap | null {
   let best: RoadSnap | null = null;
   for (const e of graph.edges) {
+    if (filter && !filter(e)) continue;
     for (let i = 1; i < e.geom.length; i++) {
       const a = e.geom[i - 1];
       const b = e.geom[i];
@@ -386,7 +420,13 @@ export function insertAccessNode(graph: RoadGraph, snap: RoadSnap, label: string
 
   const doSplit = (edge: RoadEdge, s: number) => {
     const { head, tail } = splitEdge(edge, s);
-    const w: RawWay = { id: edge.wayId, nodes: [], oneway: edge.oneway, type: edge.highwayType, maxspeed: edge.speedLimit, lanes: edge.lanes };
+    const w: RawWay = {
+      id: edge.wayId, nodes: [], oneway: edge.oneway, type: edge.highwayType,
+      maxspeed: edge.speedLimit, lanes: edge.lanes,
+      maxspeedRaw: edge.speedLimitRaw ?? null, maxspeedUnit: edge.speedLimitUnit ?? null,
+      speedSource: edge.speedLimitSource,
+      privateAccess: edge.privateAccess,
+    };
     const e1 = makeEdge(-1, edge.from, nid, head, w, edge.density);
     const e2 = makeEdge(-1, nid, edge.to, tail, w, edge.density);
     graph.edges = graph.edges.filter((x) => x.id !== edge.id);
@@ -406,41 +446,6 @@ export function insertAccessNode(graph: RoadGraph, snap: RoadSnap, label: string
   return nid;
 }
 
-/** Add a modelled hospital FORECOURT CONNECTOR: a short two-way service road
- * from the facility's own building point to its road-access node.
- *
- * Without it the ambulance started at a plain junction up to hundreds of
- * metres from the hospital it was dispatched from, and the hospital leg ended
- * at that junction instead of the hospital — visible as "the ambulance never
- * leaves/enters the hospital". The connector is a stated modelling assumption
- * (a hospital driveway), never presented as an OpenStreetMap way.
- * Returns the new building node id, which is the ambulance's start/end point. */
-export function addForecourtConnector(
-  graph: RoadGraph,
-  accessNodeId: number,
-  x: number,
-  y: number,
-  label: string,
-): number {
-  const access = graph.nodesById.get(accessNodeId)!;
-  if (Math.hypot(access.x - x, access.y - y) < 0.5) return accessNodeId; // already on the road
-  const proj = makeProjection(graph.center);
-  const ll = toLatLng(proj, x, y);
-  const nid = graph.nodes.length;
-  graph.nodes.push({
-    id: nid, x, y, lat: ll.lat, lng: ll.lng, degree: 2,
-    signalized: false, isAccess: true, accessLabel: label,
-  });
-  const head: LocalPt[] = [{ x, y }, { x: access.x, y: access.y }];
-  const w: RawWay = { id: -1, nodes: [], oneway: false, type: "service", maxspeed: null, lanes: 1 };
-  const out = makeEdge(-1, nid, accessNodeId, head, w, 0);
-  const back = makeEdge(-1, accessNodeId, nid, [...head].reverse(), w, 0);
-  if (out) graph.edges.push(out);
-  if (back) graph.edges.push(back);
-  rebuildAdjacency(graph);
-  return nid;
-}
-
 /** True when the turn fromEdge -> toEdge is permitted at their shared
  * junction, honoring real OSM `no_*` restrictions. */
 export function isTurnAllowed(graph: RoadGraph, fromEdge: RoadEdge, toEdge: RoadEdge): boolean {
@@ -453,6 +458,100 @@ export function isTurnAllowed(graph: RoadGraph, fromEdge: RoadEdge, toEdge: Road
     if (r.restriction.startsWith("no_")) return false;
   }
   return true;
+}
+
+/** Snap result anchored at an existing graph node (gate or access node).
+ * Picks an incident edge so approach costs start exactly at the node. */
+export function snapAtNode(
+  graph: RoadGraph,
+  nodeId: number,
+  distanceM: number,
+  opts?: { publicOnly?: boolean },
+): RoadSnap | null {
+  const n = graph.nodesById.get(nodeId);
+  if (!n) return null;
+  const ok = (e: RoadEdge) => (opts?.publicOnly ? e.highwayType !== "service" : true);
+  let pick: RoadEdge | undefined;
+  for (const eId of graph.out.get(nodeId) ?? []) {
+    const e = graph.edgesById.get(eId);
+    if (e && ok(e)) { pick = e; break; }
+  }
+  if (!pick) {
+    for (const e of graph.edges) {
+      if (e.to === nodeId && ok(e)) { pick = e; break; }
+    }
+  }
+  if (!pick) return null;
+  const fromNode = pick.from === nodeId;
+  return {
+    edgeId: pick.id,
+    arcPos: fromNode ? 0 : pick.length,
+    x: n.x, y: n.y, lat: n.lat, lng: n.lng, distanceM,
+  };
+}
+
+export type HospitalGate =
+  | { kind: "node"; nodeId: number; snap: RoadSnap }
+  | { kind: "snap"; snap: RoadSnap };
+
+/** Nearest node reachable from a point on a service road along service roads
+ * that also touches a public (non-service) road. One-way service roads are
+ * respected, so a blocked exit never counts as the gate. */
+function nearestServiceExitNode(graph: RoadGraph, startEdge: RoadEdge, arcPos: number): number | null {
+  const publicTouch = new Set<number>();
+  for (const e of graph.edges) {
+    if (e.highwayType === "service") continue;
+    publicTouch.add(e.from);
+    publicTouch.add(e.to);
+  }
+  const dist = new Map<number, number>();
+  const pq: [number, number][] = [];
+  const seed = (node: number, cost: number) => {
+    if (cost < (dist.get(node) ?? Infinity)) {
+      dist.set(node, cost);
+      pq.push([cost, node]);
+    }
+  };
+  seed(startEdge.to, startEdge.length - arcPos);
+  if (!startEdge.oneway) seed(startEdge.from, arcPos);
+  while (pq.length) {
+    pq.sort((a, b) => a[0] - b[0]);
+    const [d, node] = pq.shift()!;
+    if (d > (dist.get(node) ?? Infinity) + 1e-9) continue;
+    if (publicTouch.has(node)) return node;
+    for (const eId of graph.out.get(node) ?? []) {
+      const e = graph.edgesById.get(eId);
+      if (!e || e.highwayType !== "service") continue;
+      seed(e.to, d + e.length);
+    }
+  }
+  return null;
+}
+
+/** Resolve hospital road access. If the facility point snaps to a service
+ * road (hospital campus/driveway), use the GATE where that service network
+ * joins the public road network instead of a point inside the campus. */
+export function findHospitalGate(
+  graph: RoadGraph,
+  proj: Projection,
+  at: LatLng,
+  maxSnapM: number,
+): HospitalGate | null {
+  const p = toLocal(proj, at);
+  const near = snapToRoad(graph, proj, p.x, p.y, maxSnapM);
+  if (!near) return null;
+  const edge = graph.edgesById.get(near.edgeId);
+  if (!edge) return null;
+  if (edge.highwayType !== "service") return { kind: "snap", snap: near };
+  const gateNode = nearestServiceExitNode(graph, edge, near.arcPos);
+  if (gateNode !== null) {
+    const n = graph.nodesById.get(gateNode)!;
+    const snap = snapAtNode(graph, gateNode, Math.hypot(n.x - p.x, n.y - p.y), { publicOnly: true });
+    if (snap) return { kind: "node", nodeId: gateNode, snap };
+  }
+  // No connected public gate: fall back to the nearest public road point.
+  const pub = snapToRoad(graph, proj, p.x, p.y, maxSnapM, (e) => e.highwayType !== "service");
+  return pub ? { kind: "snap", snap: pub } : null;
 }
 
 export function validateNetwork(graph: RoadGraph): NetworkValidation {
