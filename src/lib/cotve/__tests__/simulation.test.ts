@@ -45,8 +45,8 @@ describe("hospital scoring honesty", () => {
       hasEmergencyTag: "unknown", specialties: [], dataCompleteness: 0.1, demo: false,
     };
     const s = scoreHospital(cand, "cardiac", 300, 2000);
-    expect(s.emergencyBonus).toBe(0.4); // neutral, not 1
-    expect(s.specialtyMatch).toBe(0);
+    expect(s.emergencyBonus).toBe(0.5); // neutral, not 1
+    expect(s.specialtyMatch).toBe(0.5); // unknown is neutral, not penalised
     expect(s.notes.some((n) => n.toLowerCase().includes("unknown"))).toBe(true);
   });
 
@@ -82,6 +82,64 @@ describe("traffic simulator", () => {
     }
     expect(g.edges.some((e) => e.density > 0)).toBe(true);
   });
+
+  it("obeys red signals, skips closed/private roads, and avoids illegal U-turns", () => {
+    const built = generateDemoGrid(center);
+    const g = built.graph;
+    // close one road pair and mark another road private BEFORE traffic spawns
+    const closed = g.edges.find((e) => e.length > 80 && !g.nodesById.get(e.to)!.signalized)!;
+    closed.blocked = true;
+    const closedRev = g.edges.find((x) => x.from === closed.to && x.to === closed.from && x.wayId === closed.wayId);
+    if (closedRev) closedRev.blocked = true;
+    const priv = g.edges.find((e) => e.length > 80 && !e.blocked && e.wayId !== closed.wayId)!;
+    priv.privateAccess = true;
+
+    const ctrl = getController();
+    ctrl.setup(g, built.projection, { trafficSeed: 11 });
+    const home = g.nodes.find((n) => !n.isAccess && n.degree >= 2)!;
+    ctrl.registerFleet([{
+      id: "TR-1", type: "BLS", homeHospitalId: "h", homeHospitalName: "Test Hospital",
+      post: { nodeId: home.id, lat: home.lat, lng: home.lng },
+    }]);
+
+    let redCrossings = 0;
+    let onForbidden = 0;
+    let illegalUTurns = 0;
+    for (let step = 0; step < 400; step++) {
+      const before = ctrl.traffic.vehicles.map((v) => ({ edgeId: v.edgeId, pos: v.pos }));
+      const green = ctrl.traffic.vehicles.map((v) => {
+        const e = g.edgesById.get(v.edgeId)!;
+        if (!g.nodesById.get(e.to)?.signalized) return true;
+        return ctrl.signals.canPass(e.to, ctrl.signals.arrivalAxis(e.to, e.from));
+      });
+      ctrl.tick(0.05);
+      ctrl.traffic.vehicles.forEach((v, i) => {
+        const b = before[i];
+        const e0 = g.edgesById.get(b.edgeId)!;
+        const stopLine = Math.max(0, e0.length - 1.2);
+        const beforeLine = b.pos <= stopLine + 1e-6;
+        if (!green[i] && beforeLine && (v.edgeId !== b.edgeId || v.pos > stopLine + 0.05)) redCrossings++;
+        const e = g.edgesById.get(v.edgeId)!;
+        if (e.blocked || e.privateAccess) onForbidden++;
+        if (v.edgeId !== b.edgeId && e.to === e0.from) {
+          const otherExit = (g.out.get(e0.to) ?? []).some((id) => {
+            const ne = g.edgesById.get(id)!;
+            return ne.id !== e0.id && !ne.blocked && !ne.privateAccess && ne.to !== e0.from;
+          });
+          if (otherExit) illegalUTurns++;
+        }
+      });
+    }
+    const report = ctrl.traffic.trafficReport();
+    expect(report.total).toBeGreaterThan(44);
+    expect(report.moving).toBeGreaterThan(0);
+    expect(redCrossings).toBe(0);
+    expect(report.redLightCrossings).toBe(0);
+    expect(onForbidden).toBe(0);
+    expect(report.onBlockedEdges).toBe(0);
+    expect(report.onPrivateEdges).toBe(0);
+    expect(illegalUTurns).toBe(0);
+  }, 60000);
 });
 
 describe("full journey simulation (phases 2-6)", () => {
